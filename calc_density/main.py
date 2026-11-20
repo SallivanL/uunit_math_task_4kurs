@@ -3,7 +3,7 @@
 from collections import defaultdict
 from itertools import groupby
 
-from calc import run_experiments, summarize
+from calc import check_monotonicity, run_experiments, summarize
 from plotting import (
     plot_cdf,
     plot_comparison,
@@ -14,14 +14,16 @@ from plotting import (
     plot_probabilities,
     plot_replay_histogram,
     plot_replays,
+    plot_replay_errors,
 )
 from report import Report
 
 
 def main(
-    *, k_values=(1, 8), massive_k=((1, 6), (1,8,15)), theta_values=(1,),
-    N_values=(20, 100, 400), N_ref=20, alpha_values=(0, 0.2, 0.5, 1, 2),
-    koef=0.7, replays=100, seed=20261115, results_root=None,
+    *, k_values=(1, 8), massive_k=((1,2, 6), (1,), (1,4)), theta_values=(1,),
+    N_values=(20, 100, 400), alpha_values=(0, 0.2, 0.5, 1, 2),
+    koef=0.7, replays=300, seed=20261115, results_root=None,
+    N_ref=None, require_monotonic=False,
 ):
     """massive_k=[1, 8, 15] задаёт смесь, [[1, 8], [2, 4]] — две независимые смеси."""
     experiments = run_experiments(
@@ -45,8 +47,12 @@ def main(
                 theory_figures[f'method_{method}_theoretical_probabilities'] = (
                     plot_probabilities(case, method)
                 )
+            report.save_theory(case, theory_figures)
             for scenario in case.noise_results:
-                figures = {'initial_histogram': plot_replay_histogram(case, scenario)}
+                figures = {
+                    'initial_histogram': plot_replay_histogram(case, scenario),
+                    'actual_D_by_replay': plot_replay_errors(case, scenario),
+                }
                 for method in range(1, 4):
                     figures[f'method_{method}_replay_histograms'] = (
                         plot_replays(case, scenario, method)
@@ -55,7 +61,7 @@ def main(
                         figures[f'method_{method}_observed_probabilities'] = (
                             plot_probabilities(case, method, scenario)
                         )
-                report.save_scenario(case, scenario, theory_figures | figures)
+                report.save_scenario(case, scenario, figures)
             rows.extend(summarize(case))
 
         rows.sort(key=lambda row: (row.N, row.alpha, row.method))
@@ -64,6 +70,17 @@ def main(
             figure = plot_comparison_three_methods(selected, k_values=group, theta=theta, alpha=alpha)
             report.save_method_comparison(group, theta, alpha=alpha, rows=selected, figure=figure)
         report.save_summary(group, theta, rows)
+        checks = check_monotonicity(rows)
+        report.save_monotonicity(group, theta, checks)
+        violations = [c for c in checks if not c.passed]
+        if require_monotonic and violations:
+            first = violations[0]
+            raise ValueError(
+                f'Монотонность D нарушена в {len(violations)} сравнениях. '
+                f'Первое: {first.metric}, метод {first.method}, ось {first.axis}, '
+                f'{first.from_x:g}→{first.to_x:g}: {first.from_D:.8g}→{first.to_D:.8g}. '
+                'Результаты не подгоняются; подробности в monotonicity_checks_*.csv.'
+            )
         summaries[theta][group] = rows
         axes = [('N', 'alpha')]
         if len(alphas) > 1:

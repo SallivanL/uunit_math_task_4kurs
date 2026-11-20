@@ -292,32 +292,34 @@ class GammaModel:
             self.partition((x_max / 3, 2 * x_max / 3), x_max=x_max),
         )
 
-    def curves(self, partitions, points=5000):
+    def curves(self, partitions, points=5000, *, extreme_model=None):
+        """Кривые CDF текущего N и плотности экстремумов опорного N_ref."""
         points = _integer(points, 'Число точек графика', 30)
+        ref = self if extreme_model is None else extreme_model
+        if ref.k_values != self.k_values or ref.theta != self.theta:
+            raise ValueError('Опорная модель должна иметь те же k и θ')
         method3_max = partitions[2].x_max
-        upper = max(self._max_plot_upper(0.0001), method3_max, partitions[0].boundaries[1])
-        minimum_focus = self._minimum_quantile(0.995)
-        # Не включаем x=0 в сетку плотности: при k < 1 там возможна особенность.
+        upper = max(ref._max_plot_upper(0.0001), method3_max, partitions[0].boundaries[1])
+        minimum_focus = ref._minimum_quantile(0.995)
         low = np.geomspace(minimum_focus * 1e-6, minimum_focus, points // 3)
         rest = np.linspace(minimum_focus, upper, points - len(low) + 1)[1:]
         landmarks = [boundary for part in partitions for boundary in part.boundaries]
         x = np.unique(np.r_[low, rest, landmarks, method3_max])
-        log_pdf = self._gamma.logpdf(x)
-        cdf = self._gamma.cdf(x)
-        sf = self._gamma.sf(x)
-        density = np.exp(logsumexp(log_pdf + np.log(self._weights), axis=0))
-        log_cdf = np.where(cdf < 0.5, self._gamma.logcdf(x), np.log1p(-np.minimum(sf, 0.5)))
-        log_sf = self._gamma.logsf(x)
+        density = np.exp(logsumexp(self._gamma.logpdf(x) + np.log(self._weights), axis=0))
+        cdf = ref._gamma.cdf(x)
+        sf = ref._gamma.sf(x)
+        log_cdf = np.where(cdf < 0.5, ref._gamma.logcdf(x), np.log1p(-np.minimum(sf, 0.5)))
+        log_sf = ref._gamma.logsf(x)
+        extreme_log_pdf = ref._gamma.logpdf(x)
 
         def extreme_density(log_factors):
-            # Нулевая степень даёт множитель 1 даже при log(F_i) = −∞.
             contributions = []
-            for index, count in enumerate(self.quotas):
-                other = np.arange(len(self.quotas)) != index
-                combined = np.sum(self._counts[other] * log_factors[other], axis=0)
+            for index, count in enumerate(ref.quotas):
+                other = np.arange(len(ref.quotas)) != index
+                combined = np.sum(ref._counts[other] * log_factors[other], axis=0)
                 if count > 1:
                     combined += (count - 1) * log_factors[index]
-                contributions.append(np.log(count) + log_pdf[index] + combined)
+                contributions.append(np.log(count) + extreme_log_pdf[index] + combined)
             return np.exp(logsumexp(contributions, axis=0))
 
         return Curves(x, density, extreme_density(log_sf), extreme_density(log_cdf), self.cdf(x))
@@ -417,47 +419,39 @@ def evaluate_method(samples, partition, error_terms):
 
 def run_experiments(
     *, k_values, massive_k, theta_values, N_values, alpha_values, koef, replays, seed,
-    N_ref=20, with_curves=True,
+    with_curves=True, N_ref=None,
 ):
-    """Генерирует по одному результату для каждой комбинации группы k, θ и N."""
+    """Одна опорная модель экстремумов для всей серии N, новые выборки в повторах.
+
+    Если N_ref=None, используется наименьшее значение N серии. Границы метода 1
+    одинаковы при всех N; p пересчитываются для теории соответствующего N.
+    """
     groups = normalize_experiment_groups(massive_k, k_values)
     thetas = _unique((_real(value, 'θ', 0) for value in theta_values), 'Значения θ')
     sizes = _unique((_integer(value, 'N', 1) for value in N_values), 'Значения N')
-    N_ref = _integer(N_ref, 'N_ref', 1)
+    N_ref = min(sizes) if N_ref is None else _integer(N_ref, 'N_ref', 1)
     alphas = _unique((_real(alpha, 'α', 0, inclusive=True) for alpha in alpha_values), 'Значения α')
     replays = _integer(replays, 'Число повторений', 1)
     seed = _integer(seed, 'Seed', 0) if seed is not None else int(np.random.SeedSequence().entropy)
     rng = np.random.default_rng(seed)
 
-    quotas_by_group = {}
-    for group in groups:
-        reference_quotas = calculate_mixed_sample_counts(group, N_ref)
-        quotas_by_group[group] = {}
-        for N in sizes:
-            counts = [count * N for count in reference_quotas]
-            if any(count % N_ref for count in counts):
-                raise ValueError(f'N={N} не сохраняет точные пропорции квот {reference_quotas} '
-                                 f'группы k={group} при N_ref={N_ref}.')
-            quotas_by_group[group][N] = [count // N_ref for count in counts]
-
     for group in groups:
         for theta in thetas:
             reference = GammaModel(group, theta, N_ref)
-            reference_parts = reference.partitions(koef)
-            curves = reference.curves(reference_parts) if with_curves else None
-            terms = {
-                alpha: tuple(reference.error_terms(
-                    part.probabilities, reference.noisy_component_probabilities(part.boundaries, alpha),
-                ) for part in reference_parts)
-                for alpha in alphas
-            }
+            first_boundaries = reference.extreme_boundaries(koef)
             for N in sizes:
-                model = GammaModel(group, theta, N, quotas=quotas_by_group[group][N])
-                partitions = tuple(
-                    Partition(part.boundaries, part.probabilities, part.cdf_levels,
-                              part.clean_expected_error * N_ref / N, part.x_max)
-                    for part in reference_parts
-                )
+                model = GammaModel(group, theta, N)
+                own_parts = model.partitions(koef)
+                partitions = (model.partition(first_boundaries), *own_parts[1:])
+                curves = (model.curves(partitions, extreme_model=reference)
+                          if with_curves else None)
+                terms = {
+                    alpha: tuple(model.error_terms(
+                        part.probabilities, model.noisy_component_probabilities(part.boundaries, alpha),
+                    ) for part in partitions)
+                    for alpha in alphas
+                }
+
                 clean, components = model.draw(replays, rng)
                 standard_noise = rng.standard_normal(clean.shape)
                 results = []
@@ -480,3 +474,42 @@ def summarize(experiment):
         for scenario in experiment.noise_results
         for index, (method, part) in enumerate(zip(scenario.methods, experiment.partitions), 1)
     ]
+
+
+@dataclass(frozen=True)
+class MonotonicityCheck:
+    """Соседние значения D, проверяемые без исправления наблюдений."""
+    metric: str
+    method: int
+    axis: str
+    fixed_value: float
+    from_x: float
+    to_x: float
+    from_D: float
+    to_D: float
+    passed: bool
+
+
+def check_monotonicity(rows, metrics=('mean_error', 'expected_error')):
+    """Строгое снижение D по N и строгий рост D по α; не меняет показатели."""
+    checks = []
+    rows = tuple(rows)
+    for metric in metrics:
+        if metric not in ('mean_error', 'pooled_error', 'expected_error',
+                          'expected_pooled_error'):
+            raise ValueError(f'Неизвестный показатель D: {metric}')
+        for method in sorted({r.method for r in rows}):
+            selected = [r for r in rows if r.method == method]
+            for axis, fixed_axis in (('N', 'alpha'), ('alpha', 'N')):
+                for fixed in sorted({getattr(r, fixed_axis) for r in selected}):
+                    series = sorted((r for r in selected
+                                     if getattr(r, fixed_axis) == fixed),
+                                    key=lambda r: getattr(r, axis))
+                    for first, second in zip(series, series[1:]):
+                        y0, y1 = float(getattr(first, metric)), float(getattr(second, metric))
+                        checks.append(MonotonicityCheck(
+                            metric, method, axis, float(fixed),
+                            float(getattr(first, axis)), float(getattr(second, axis)),
+                            y0, y1, (y1 < y0 if axis == 'N' else y1 > y0),
+                        ))
+    return tuple(checks)

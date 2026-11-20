@@ -13,7 +13,7 @@ AREA_KEYS = ('orange', 'blue', 'green')
 AREA_LABELS = ('Оранжевая', 'Синяя', 'Зелёная')
 METHOD_LABELS = ('Метод 1', 'Метод 2', 'Метод 3')
 COEFFICIENT_COLUMNS = (
-    'method_1_expected_D', 'method_2_expected_D', 'method_3_expected_D',
+    'method_1_mean_actual_D', 'method_2_mean_actual_D', 'method_3_mean_actual_D',
 )
 SUMMARY_COLUMNS = (
     'N', 'alpha', 'method', 'mean_error', 'std_error', 'pooled_error', 'clean_expected_error',
@@ -56,6 +56,21 @@ class Report:
     def alpha_dir(self, k_values, alpha):
         return self.group_dir(k_values) / f'alpha_{_number(alpha)}'
 
+    def save_theory(self, experiment, figures):
+        """Один комплект теоретических результатов на (k, θ, N)."""
+        directory = (self.group_dir(experiment.k_values)
+                     / f'theory_theta_{_number(experiment.theta)}' / f'N_{experiment.N}')
+        directory.mkdir(parents=True, exist_ok=True)
+        _save_figures(directory, '', figures)
+        _write_csv(directory / 'theoretical_areas.csv', (
+            'method', 'N_ref', 'boundary_a', 'boundary_b',
+            'p_orange', 'p_blue', 'p_green', 'clean_expected_D',
+        ), (
+            (method, experiment.N_ref, *part.boundaries, *part.probabilities,
+             part.clean_expected_error)
+            for method, part in enumerate(experiment.partitions, 1)
+        ))
+
     def save_scenario(self, experiment, scenario, figures):
         directory = self.alpha_dir(experiment.k_values, scenario.alpha) / f'N_{experiment.N}'
         group = _group_name(experiment.k_values)
@@ -85,7 +100,7 @@ class Report:
             'N', *COEFFICIENT_COLUMNS,
             'alpha', 'seed', 'replays', 'N_ref',
         ), (
-            (N, *(row.expected_pooled_error for row in methods),
+            (N, *(row.mean_error for row in methods),
              alpha, methods[0].seed, methods[0].replays, methods[0].N_ref)
             for N, methods in _comparison_by_size(rows)
         ))
@@ -95,6 +110,34 @@ class Report:
         directory.mkdir(parents=True, exist_ok=True)
         _write_csv(directory / f'comparison_theta_{_number(theta)}.csv',
                    ('alpha', 'N', *COEFFICIENT_COLUMNS), _coefficient_rows(rows))
+
+    def save_monotonicity(self, k_values, theta, checks):
+        """Сохраняет каждое сравнение без искусственной правки фактической D."""
+        directory = self.group_dir(k_values)
+        directory.mkdir(parents=True, exist_ok=True)
+        stem = f'monotonicity_checks_theta_{_number(theta)}'
+        _write_csv(directory / f'{stem}.csv', (
+            'metric', 'method', 'axis', 'fixed_value', 'from_x', 'to_x',
+            'from_D', 'to_D', 'passed',
+        ), (astuple(check) for check in checks))
+        failures = [check for check in checks if not check.passed]
+        lines = [
+            '# Проверка монотонности', '',
+            f'Сравнений: {len(checks)}; нарушений: {len(failures)}.', '',
+            'Для N требуется строгое уменьшение, для α — строгое увеличение.',
+            'Фактическая D случайна: строгая монотонность не является',
+            'универсальным свойством статистики. Никаких корректировок D не делается.', '',
+        ]
+        if failures:
+            lines += ['## Нарушения', '']
+            for ch in failures[:100]:
+                lines.append(f'- `{ch.metric}`, метод {ch.method}, `{ch.axis}`, '
+                             f'фиксировано {ch.fixed_value:g}: '
+                             f'{ch.from_x:g} → {ch.to_x:g}, '
+                             f'D: {ch.from_D:.12g} → {ch.to_D:.12g}')
+            if len(failures) > 100:
+                lines.append(f'- Ещё {len(failures) - 100} нарушений см. в CSV.')
+        (directory / f'{stem}.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
     def save_noise_comparison(self, k_values, theta, figure):
         directory = self.group_dir(k_values)
@@ -133,7 +176,7 @@ class Report:
         columns = (
             'replay',
             *(f'{prefix}{area}_count' for prefix in ('', 'method2_', 'method3_') for area in AREA_KEYS),
-            'total',
+            'total', 'method_1_D', 'method_2_D', 'method_3_D',
         )
         mixed = len(experiment.k_values) > 1
         quotas = sorted(
@@ -141,9 +184,11 @@ class Report:
             for k, count in zip(experiment.k_values, experiment.quotas)
         ) if mixed else []
         _write_csv(path, (*columns, *(key for key, _ in quotas)), (
-            (replay, *(count for counts in methods for count in counts), experiment.N,
+            (replay, *(int(count) for result in scenario.methods
+                        for count in result.counts[index]), experiment.N,
+             *(float(result.errors[index]) for result in scenario.methods),
              *(count for _, count in quotas))
-            for replay, methods in enumerate(zip(*(result.counts for result in scenario.methods)), 1)
+            for index, replay in enumerate(range(1, len(experiment.clean_samples) + 1))
         ))
 
     @staticmethod
@@ -166,7 +211,7 @@ class Report:
 def _coefficient_rows(rows):
     by_case = {}
     for row in rows:
-        by_case.setdefault((row.alpha, row.N), {})[row.method] = row.expected_pooled_error
+        by_case.setdefault((row.alpha, row.N), {})[row.method] = row.mean_error
     for (alpha, N), coefficients in sorted(by_case.items()):
         yield alpha, N, *(coefficients[method] for method in (1, 2, 3))
 
@@ -195,9 +240,10 @@ def _markdown(experiment, scenario):
         f'`k = {k}`, `θ = {experiment.theta:g}`, `N = {experiment.N}`, `replays = {replays}`',
         '',
         f'`α = {scenario.alpha:g}`, `koef = {experiment.koef:g}`, `seed = {experiment.seed}`', '',
-        f'Границы зафиксированы при `N_ref = {experiment.N_ref}` для всей серии N и α.', '',
-        'Основные сравнительные таблицы и графики показывают `E[D объединённой]`. '
-        'В этом подробном отчёте сохранены также фактические D по наблюдениям.', '',
+        f'Для метода 1 использовано общее `N_ref = {experiment.N_ref}`. '
+        'Теоретические границы и вероятности общие для всех повторений и значений α.', '',
+        'Основные сравнительные графики и таблицы показывают среднюю фактическую D '
+        'отдельных повторений. Теоретические ожидания приведены только для диагностики.', '',
     ]
     if len(k_values) > 1:
         quotas = ', '.join(
@@ -257,9 +303,9 @@ def _markdown(experiment, scenario):
         lines.append(f'| {method} | {result.pooled_error:.12g} | '
                      f'{result.expected_pooled_error:.12g} |')
     lines += [
-        '', 'При фиксированных границах, пропорциях смеси, α и числе повторов ожидаемая объединённая D '
-        'уменьшается с N. Отдельные фактические значения могут увеличиваться из-за '
-        'случайного разброса. Добавление шума иногда уменьшает случайное отклонение; '
-        'рост фактической D при каждом увеличении α не гарантирован.',
+        '', 'Границы метода 1 фиксированы по N_ref при всех N. '
+        'При неизменных долях смеси математическое ожидание D при фиксированном α '
+        'строго убывает с ростом N. Но фактическая D может изменяться немонотонно, '
+        'а рост D по α не гарантирован даже в теоретическом ожидании для всех методов.',
     ]
     return '\n'.join(lines) + '\n'

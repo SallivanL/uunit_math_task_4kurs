@@ -192,8 +192,8 @@ class ReportTests(unittest.TestCase):
             self.assertEqual({row['k_group'] for row in all_groups}, {'1_8_15', '2_4'})
             group_coefficients = self.read_csv(group / 'comparison_theta_1.csv')
             self.assertEqual(list(group_coefficients[0]),
-                             ['alpha', 'N', 'method_1_expected_D',
-                              'method_2_expected_D', 'method_3_expected_D'])
+                             ['alpha', 'N', 'method_1_D',
+                              'method_2_D', 'method_3_D'])
             self.assertEqual([float(row['alpha']) for row in group_coefficients], [0, 1])
             for row in group_coefficients:
                 matching = [item for item in all_groups
@@ -201,8 +201,8 @@ class ReportTests(unittest.TestCase):
                             and item['alpha'] == row['alpha']]
                 self.assertEqual(len(matching), 3)
                 for item in matching:
-                    self.assertEqual(float(row[f"method_{item['method']}_expected_D"]),
-                                     float(item['expected_pooled_error']))
+                    self.assertEqual(float(row[f"method_{item['method']}_D"]),
+                                     float(item['pooled_error']))
             self.assertTrue((root / 'comparison_all_groups_theta_1_alpha_1.png').is_file())
             self.assertTrue((root / 'comparison_all_groups_theta_1_N_20.png').is_file())
             coefficients = self.read_csv(root / 'comparison_all_groups_theta_1_N_20.csv')
@@ -210,8 +210,8 @@ class ReportTests(unittest.TestCase):
             for row in all_groups:
                 matching = next(item for item in coefficients
                                 if item['k_group'] == row['k_group'] and item['alpha'] == row['alpha'])
-                self.assertEqual(float(matching[f"method_{row['method']}_expected_D"]),
-                                 float(row['expected_pooled_error']))
+                self.assertEqual(float(matching[f"method_{row['method']}_D"]),
+                                 float(row['pooled_error']))
                 self.assertAlmostEqual(
                     float(row['expected_pooled_error']),
                     float(row['bias_squared']) + float(row['variance_coefficient'])
@@ -220,7 +220,7 @@ class ReportTests(unittest.TestCase):
             self.assertEqual({key: summary[0][key] for key in ('alpha', 'seed', 'replays', 'N_ref')},
                              {'alpha': '0.0', 'seed': '24', 'replays': '2', 'N_ref': '20'})
             self.assertEqual(list(summary[0]), [
-                'N', 'method_1_expected_D', 'method_2_expected_D', 'method_3_expected_D',
+                'N', 'method_1_D', 'method_2_D', 'method_3_D',
                 'alpha', 'seed', 'replays', 'N_ref',
             ])
             group_call = next(
@@ -230,14 +230,14 @@ class ReportTests(unittest.TestCase):
             )
             group_chart = plot_group_comparison(*group_call.args, **group_call.kwargs)
             for method, ax in enumerate(group_chart.axes, 1):
-                self.assertEqual(ax.get_ylabel(), 'E[D]')
+                self.assertEqual(ax.get_ylabel(), 'D')
                 for k_values, line in zip(group_call.args[0], ax.lines):
                     k_group = '_'.join(f'{k:g}' for k in k_values)
                     observed = [row for row in coefficients if row['k_group'] == k_group]
                     observed.sort(key=lambda row: float(row['alpha']))
                     np.testing.assert_allclose(
                         line.get_ydata(),
-                        [float(row[f'method_{method}_expected_D']) for row in observed],
+                        [float(row[f'method_{method}_D']) for row in observed],
                     )
             self.assertIn('повторений=2', group_chart._suptitle.get_text())
             noise_call = next(
@@ -246,10 +246,10 @@ class ReportTests(unittest.TestCase):
             )
             noise_chart = plot_noise_comparison(*noise_call.args, **noise_call.kwargs)
             for method, ax in enumerate(noise_chart.axes, 1):
-                self.assertEqual(ax.get_ylabel(), 'E[D]')
+                self.assertEqual(ax.get_ylabel(), 'D')
                 np.testing.assert_allclose(
                     ax.lines[0].get_ydata(),
-                    [float(row[f'method_{method}_expected_D']) for row in group_coefficients],
+                    [float(row[f'method_{method}_D']) for row in group_coefficients],
                 )
             self.assertIn('повторений=2', noise_chart._suptitle.get_text())
             expected_call = next(
@@ -318,15 +318,15 @@ class ReportTests(unittest.TestCase):
                 original = next(row for row in all_groups
                                 if row['k_group'] == '1_8_15' and row['alpha'] == '0.0'
                                 and int(row['method']) == number)
-                expected_pooled = float(original['expected_pooled_error'])
-                self.assertAlmostEqual(float(summary[0][f'method_{number}_expected_D']),
-                                       expected_pooled)
+                actual_pooled = float(original['pooled_error'])
+                self.assertAlmostEqual(float(summary[0][f'method_{number}_D']),
+                                       actual_pooled)
                 self.assertAlmostEqual(float(original['pooled_error']), pooled)
                 self.assertIn(f'**Метод {number}: итог D**', notes)
                 self.assertIn(f'**{pooled:.10f}**', notes)
                 self.assertAlmostEqual(compare_figure.axes[0].lines[number - 1].get_ydata()[0],
-                                       expected_pooled)
-            self.assertEqual(compare_figure.axes[0].get_ylabel(), 'E[D]')
+                                       actual_pooled)
+            self.assertEqual(compare_figure.axes[0].get_ylabel(), 'D')
             self.assertIn('повторений=2', compare_figure.axes[0].get_title())
             histogram = plot_replay_histogram(*histogram_call.args)
             np.testing.assert_allclose(
