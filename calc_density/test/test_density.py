@@ -11,7 +11,10 @@ from calc import (
     GammaModel, apply_noise, classify_samples, normalize_experiment_groups, run_experiments,
 )
 from main import main
-from plotting import plot_comparison, plot_comparison_three_methods, plot_replay_histogram
+from plotting import (
+    plot_comparison, plot_comparison_three_methods, plot_group_comparison,
+    plot_noise_comparison, plot_replay_histogram,
+)
 
 
 def make_case(**options):
@@ -154,6 +157,8 @@ class ReportTests(unittest.TestCase):
                 as comparison_plot,
                 patch('main.plot_replay_histogram', wraps=plot_replay_histogram) as initial_histogram,
                 patch('main.plot_comparison', wraps=plot_comparison) as expected_plot,
+                patch('main.plot_group_comparison', wraps=plot_group_comparison) as group_plot,
+                patch('main.plot_noise_comparison', wraps=plot_noise_comparison) as noise_plot,
             ):
                 root = main(massive_k=[[1, 8, 15], [2, 4]], N_values=(20,), theta_values=(1, 2),
                             alpha_values=(1, 0), replays=2, seed=24, results_root=tmp)
@@ -187,7 +192,8 @@ class ReportTests(unittest.TestCase):
             self.assertEqual({row['k_group'] for row in all_groups}, {'1_8_15', '2_4'})
             group_coefficients = self.read_csv(group / 'comparison_theta_1.csv')
             self.assertEqual(list(group_coefficients[0]),
-                             ['alpha', 'N', 'method_1_D', 'method_2_D', 'method_3_D'])
+                             ['alpha', 'N', 'method_1_expected_D',
+                              'method_2_expected_D', 'method_3_expected_D'])
             self.assertEqual([float(row['alpha']) for row in group_coefficients], [0, 1])
             for row in group_coefficients:
                 matching = [item for item in all_groups
@@ -195,8 +201,8 @@ class ReportTests(unittest.TestCase):
                             and item['alpha'] == row['alpha']]
                 self.assertEqual(len(matching), 3)
                 for item in matching:
-                    self.assertEqual(float(row[f"method_{item['method']}_D"]),
-                                     float(item['pooled_error']))
+                    self.assertEqual(float(row[f"method_{item['method']}_expected_D"]),
+                                     float(item['expected_pooled_error']))
             self.assertTrue((root / 'comparison_all_groups_theta_1_alpha_1.png').is_file())
             self.assertTrue((root / 'comparison_all_groups_theta_1_N_20.png').is_file())
             coefficients = self.read_csv(root / 'comparison_all_groups_theta_1_N_20.csv')
@@ -204,21 +210,64 @@ class ReportTests(unittest.TestCase):
             for row in all_groups:
                 matching = next(item for item in coefficients
                                 if item['k_group'] == row['k_group'] and item['alpha'] == row['alpha'])
-                self.assertEqual(float(matching[f"method_{row['method']}_D"]),
-                                 float(row['pooled_error']))
+                self.assertEqual(float(matching[f"method_{row['method']}_expected_D"]),
+                                 float(row['expected_pooled_error']))
+                self.assertAlmostEqual(
+                    float(row['expected_pooled_error']),
+                    float(row['bias_squared']) + float(row['variance_coefficient'])
+                    / (int(row['N']) * int(row['replays'])),
+                )
             self.assertEqual({key: summary[0][key] for key in ('alpha', 'seed', 'replays', 'N_ref')},
                              {'alpha': '0.0', 'seed': '24', 'replays': '2', 'N_ref': '20'})
+            self.assertEqual(list(summary[0]), [
+                'N', 'method_1_expected_D', 'method_2_expected_D', 'method_3_expected_D',
+                'alpha', 'seed', 'replays', 'N_ref',
+            ])
+            group_call = next(
+                call for call in group_plot.call_args_list
+                if call.kwargs['theta'] == 1 and call.kwargs['x_axis'] == 'alpha'
+                and call.kwargs['fixed_value'] == 20
+            )
+            group_chart = plot_group_comparison(*group_call.args, **group_call.kwargs)
+            for method, ax in enumerate(group_chart.axes, 1):
+                self.assertEqual(ax.get_ylabel(), 'E[D]')
+                for k_values, line in zip(group_call.args[0], ax.lines):
+                    k_group = '_'.join(f'{k:g}' for k in k_values)
+                    observed = [row for row in coefficients if row['k_group'] == k_group]
+                    observed.sort(key=lambda row: float(row['alpha']))
+                    np.testing.assert_allclose(
+                        line.get_ydata(),
+                        [float(row[f'method_{method}_expected_D']) for row in observed],
+                    )
+            self.assertIn('повторений=2', group_chart._suptitle.get_text())
+            noise_call = next(
+                call for call in noise_plot.call_args_list
+                if call.kwargs['theta'] == 1 and call.kwargs['k_values'] == (1, 8, 15)
+            )
+            noise_chart = plot_noise_comparison(*noise_call.args, **noise_call.kwargs)
+            for method, ax in enumerate(noise_chart.axes, 1):
+                self.assertEqual(ax.get_ylabel(), 'E[D]')
+                np.testing.assert_allclose(
+                    ax.lines[0].get_ydata(),
+                    [float(row[f'method_{method}_expected_D']) for row in group_coefficients],
+                )
+            self.assertIn('повторений=2', noise_chart._suptitle.get_text())
             expected_call = next(
                 call for call in expected_plot.call_args_list
                 if call.kwargs['x_axis'] == 'N' and call.kwargs['fixed_value'] == 1
                 and call.kwargs['theta'] == 1 and call.kwargs['k_values'] == (1, 8, 15)
             )
             expected_chart = plot_comparison(*expected_call.args, **expected_call.kwargs)
+            self.assertIn('Диагностика', expected_chart._suptitle.get_text())
             noisy_notes = (noisy_path / f'report{suffix}.md').read_text()
             for ax, row in zip(expected_chart.axes, diagnostics):
                 self.assertAlmostEqual(ax.lines[0].get_ydata()[0], float(row['expected_error']))
                 self.assertAlmostEqual(ax.lines[1].get_ydata()[0], float(row['mean_error']))
                 self.assertIn(f"| {float(row['expected_error']):.12g} |", noisy_notes)
+                self.assertIn(
+                    f"| Метод {row['method']} | {float(row['pooled_error']):.12g} | "
+                    f"{float(row['expected_pooled_error']):.12g} |", noisy_notes,
+                )
             self.assertEqual(len(replays), 2)
             self.assertEqual(len(samples), 40)
             self.assertEqual(len(areas), 9)
@@ -238,18 +287,47 @@ class ReportTests(unittest.TestCase):
             )
             compare_figure = plot_comparison_three_methods(*comparison_call.args,
                                                            **comparison_call.kwargs)
-            for number in (1, 2, 3):
-                method_areas = [area for area in areas if area['method'] == f'Метод {number}']
-                pooled = sum(float(area['chi_squared_contribution']) for area in method_areas)
-                self.assertAlmostEqual(float(summary[0][f'method_{number}_chi_squared']), pooled)
-                self.assertIn(f'**Метод {number}: итог χ²**', notes)
-                self.assertAlmostEqual(compare_figure.axes[0].lines[number - 1].get_ydata()[0],
-                                       pooled)
             histogram_call = next(
                 call for call in initial_histogram.call_args_list
                 if call.args[0].theta == 1 and call.args[1].alpha == 0
                 and call.args[0].k_values == (1, 8, 15)
             )
+            clean_case = histogram_call.args[0]
+            raw_values = np.array([float(sample['noisy']) for sample in clean])
+            for number in (1, 2, 3):
+                method_areas = [area for area in areas if area['method'] == f'Метод {number}']
+                pooled = sum(float(area['chi_squared_contribution']) for area in method_areas)
+                part = clean_case.partitions[number - 1]
+                a, b = part.boundaries
+                raw_counts = np.array([
+                    np.count_nonzero(raw_values <= a),
+                    np.count_nonzero((raw_values > a) & (raw_values < b)),
+                    np.count_nonzero(raw_values >= b),
+                ])
+                np.testing.assert_array_equal(
+                    raw_counts, [int(area['observed_count']) for area in method_areas],
+                )
+                prefix = '' if number == 1 else f'method{number}_'
+                np.testing.assert_array_equal(raw_counts, [
+                    sum(int(row[f'{prefix}{area}_count']) for row in replays)
+                    for area in ('orange', 'blue', 'green')
+                ])
+                direct_D = np.sum(((part.probabilities - raw_counts / len(raw_values))
+                                   / part.probabilities)**2)
+                self.assertAlmostEqual(pooled, direct_D)
+                original = next(row for row in all_groups
+                                if row['k_group'] == '1_8_15' and row['alpha'] == '0.0'
+                                and int(row['method']) == number)
+                expected_pooled = float(original['expected_pooled_error'])
+                self.assertAlmostEqual(float(summary[0][f'method_{number}_expected_D']),
+                                       expected_pooled)
+                self.assertAlmostEqual(float(original['pooled_error']), pooled)
+                self.assertIn(f'**Метод {number}: итог D**', notes)
+                self.assertIn(f'**{pooled:.10f}**', notes)
+                self.assertAlmostEqual(compare_figure.axes[0].lines[number - 1].get_ydata()[0],
+                                       expected_pooled)
+            self.assertEqual(compare_figure.axes[0].get_ylabel(), 'E[D]')
+            self.assertIn('повторений=2', compare_figure.axes[0].get_title())
             histogram = plot_replay_histogram(*histogram_call.args)
             np.testing.assert_allclose(
                 [bar.get_height() for bar in histogram.axes[0].patches],

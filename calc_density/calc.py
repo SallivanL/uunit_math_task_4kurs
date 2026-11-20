@@ -43,6 +43,7 @@ class MethodResult:
     expected_error: float
     bias_squared: float
     variance_coefficient: float
+    expected_pooled_error: float
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,7 @@ class SummaryRow:
     seed: int
     replays: int
     N_ref: int
+    expected_pooled_error: float
 
 
 def _real(value, name, minimum, *, inclusive=False):
@@ -390,6 +392,7 @@ def relative_error(observed_fractions, probabilities):
 
 
 def evaluate_method(samples, partition, error_terms):
+    """Фактическая D и её ожидания для одного повтора и всех повторов вместе."""
     counts = classify_samples(samples, partition.boundaries)
     fractions = counts / samples.shape[1]
     errors = relative_error(fractions, partition.probabilities)
@@ -408,7 +411,7 @@ def evaluate_method(samples, partition, error_terms):
     return MethodResult(
         counts, fractions, tuple(areas), errors, float(errors.mean()), std, pooled,
         standard_error, bias_squared + variance_coefficient / samples.shape[1],
-        bias_squared, variance_coefficient,
+        bias_squared, variance_coefficient, bias_squared + variance_coefficient / samples.size,
     )
 
 
@@ -472,7 +475,8 @@ def summarize(experiment):
         SummaryRow(experiment.N, scenario.alpha, index, method.mean_error, method.std_error,
                    method.pooled_error, part.clean_expected_error, method.mean_standard_error,
                    method.expected_error, method.bias_squared, method.variance_coefficient,
-                   experiment.seed, len(experiment.clean_samples), experiment.N_ref)
+                   experiment.seed, len(experiment.clean_samples), experiment.N_ref,
+                   method.expected_pooled_error)
         for scenario in experiment.noise_results
         for index, (method, part) in enumerate(zip(scenario.methods, experiment.partitions), 1)
     ]

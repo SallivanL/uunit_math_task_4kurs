@@ -132,16 +132,16 @@ def plot_replays(experiment, scenario, method):
 
 
 def plot_comparison_three_methods(rows, *, k_values, theta, alpha):
-    """Объединённая ошибка по N на одном графике для всех трёх методов."""
+    """Ожидание объединённой D по N для всех трёх методов."""
     k = ', '.join(f'{value:g}' for value in k_values)
     figure, ax = _axes(
-        f'Объединённая ошибка трёх методов\nk={k}, θ={theta:g}, α={alpha:g}\n'
-        f'Границы при N_ref={rows[0].N_ref}',
-        'Размер выборки N', r'$\chi^2$',
+        f'Ожидаемый коэффициент D по объединённым повторам\nk={k}, θ={theta:g}, α={alpha:g}\n'
+        f'Границы при N_ref={rows[0].N_ref}, повторений={rows[0].replays}',
+        'Размер выборки N', 'E[D]',
     )
     for method, marker in enumerate(('o', 's', '^'), 1):
-        data = [row for row in rows if row.method == method]
-        ax.plot([row.N for row in data], [row.pooled_error for row in data],
+        data = sorted((row for row in rows if row.method == method), key=lambda row: row.N)
+        ax.plot([row.N for row in data], [row.expected_pooled_error for row in data],
                 marker=marker, label=f'Метод {method}')
     ax.set_xticks(sorted({row.N for row in rows}))
     ax.set_ylim(bottom=0)
@@ -155,13 +155,14 @@ def plot_comparison(rows, *, x_axis, fixed_value, k_values, theta):
     k = ', '.join(f'{value:g}' for value in k_values)
     fixed_label = 'α' if x_axis == 'N' else 'N'
     xlabel = 'Размер выборки N' if x_axis == 'N' else 'Уровень шума α'
-    figure.suptitle(f'Средняя ошибка по повторениям\n'
+    figure.suptitle(f'Диагностика средней D отдельных повторов\n'
                     f'k={k}, θ={theta:g}, {fixed_label}={fixed_value:g} · '
-                    f'границы при N_ref={rows[0].N_ref}')
+                    f'границы при N_ref={rows[0].N_ref}, повторений={rows[0].replays}')
     for method, ax in enumerate(axes, 1):
         data = [row for row in rows if row.method == method]
         x = [getattr(row, x_axis) for row in data]
-        ax.plot(x, [row.expected_error for row in data], '--', color='#555555', label='E[D]')
+        ax.plot(x, [row.expected_error for row in data], '--', color='#555555',
+                label='E[D одного повтора]')
         means = [row.mean_error for row in data]
         if all(row.mean_standard_error is not None for row in data):
             ax.errorbar(x, means, yerr=[1.96 * row.mean_standard_error for row in data],
@@ -176,18 +177,18 @@ def plot_comparison(rows, *, x_axis, fixed_value, k_values, theta):
 
 
 def plot_noise_comparison(rows, *, k_values, theta):
-    """Ожидаемый коэффициент в зависимости от α для всех размеров N."""
+    """Ожидание объединённой D в зависимости от α для всех размеров N."""
     figure = Figure(figsize=(13, 5), layout='constrained')
     axes = figure.subplots(1, 3)
     k = ', '.join(f'{value:g}' for value in k_values)
-    figure.suptitle(f'Влияние шума на ожидаемую ошибку\nk={k}, θ={theta:g} · '
-                    f'границы при N_ref={rows[0].N_ref}')
+    figure.suptitle(f'Влияние шума на ожидаемую объединённую D\nk={k}, θ={theta:g} · '
+                    f'границы при N_ref={rows[0].N_ref}, повторений={rows[0].replays}')
     sizes = sorted({row.N for row in rows})
     for method, ax in enumerate(axes, 1):
         for N in sizes:
             series = sorted((row for row in rows if row.method == method and row.N == N),
                             key=lambda row: row.alpha)
-            ax.plot([row.alpha for row in series], [row.expected_error for row in series],
+            ax.plot([row.alpha for row in series], [row.expected_pooled_error for row in series],
                     'o-', label=f'N={N}')
         ax.set(title=f'Метод {method}', xlabel='Уровень шума α', ylabel='E[D]', ylim=(0, None))
         ax.set_xticks(sorted({row.alpha for row in rows}))
@@ -197,13 +198,16 @@ def plot_noise_comparison(rows, *, k_values, theta):
 
 
 def plot_group_comparison(groups, *, theta, x_axis, fixed_value):
-    """Сравнивает D по объединённым повторам для групп k."""
+    """Сравнивает ожидание объединённой D для групп k."""
     figure = Figure(figsize=(13, 5), layout='constrained')
     axes = figure.subplots(1, 3)
     fixed_label = 'N' if x_axis == 'alpha' else 'α'
     xlabel = 'Уровень шума α' if x_axis == 'alpha' else 'Размер выборки N'
-    figure.suptitle(f'Коэффициент D по объединённой выборке\n'
-                    f'θ={theta:g}, {fixed_label}={fixed_value:g}')
+    replays = ', '.join(str(value) for value in sorted({
+        row.replays for rows in groups.values() for row in rows
+    }))
+    figure.suptitle(f'Ожидаемый коэффициент D по объединённым повторам\n'
+                    f'θ={theta:g}, {fixed_label}={fixed_value:g}, повторений={replays}')
     for method, ax in enumerate(axes, 1):
         ticks = set()
         for group, rows in groups.items():
@@ -212,8 +216,8 @@ def plot_group_comparison(groups, *, theta, x_axis, fixed_value):
             x = [getattr(row, x_axis) for row in series]
             ticks.update(x)
             label = ', '.join(f'{value:g}' for value in group)
-            ax.plot(x, [row.pooled_error for row in series], 'o-', label=f'k={label}')
-        ax.set(title=f'Метод {method}', xlabel=xlabel, ylabel='D', ylim=(0, None))
+            ax.plot(x, [row.expected_pooled_error for row in series], 'o-', label=f'k={label}')
+        ax.set(title=f'Метод {method}', xlabel=xlabel, ylabel='E[D]', ylim=(0, None))
         ax.set_xticks(sorted(ticks))
         ax.grid(axis='y', alpha=0.24)
     axes[0].legend()

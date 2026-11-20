@@ -12,11 +12,13 @@ RESULTS_DIR = Path(__file__).resolve().parent / 'results'
 AREA_KEYS = ('orange', 'blue', 'green')
 AREA_LABELS = ('Оранжевая', 'Синяя', 'Зелёная')
 METHOD_LABELS = ('Метод 1', 'Метод 2', 'Метод 3')
-COEFFICIENT_COLUMNS = ('method_1_D', 'method_2_D', 'method_3_D')
+COEFFICIENT_COLUMNS = (
+    'method_1_expected_D', 'method_2_expected_D', 'method_3_expected_D',
+)
 SUMMARY_COLUMNS = (
     'N', 'alpha', 'method', 'mean_error', 'std_error', 'pooled_error', 'clean_expected_error',
     'mean_standard_error', 'expected_error', 'bias_squared', 'variance_coefficient',
-    'seed', 'replays', 'N_ref',
+    'seed', 'replays', 'N_ref', 'expected_pooled_error',
 )
 
 
@@ -80,10 +82,10 @@ class Report:
         stem = f'comparison_three_methods_theta_{_number(theta)}'
         figure.savefig(directory / f'{stem}.png', dpi=150)
         _write_csv(directory / f'{stem}.csv', (
-            'N', 'method_1_chi_squared', 'method_2_chi_squared', 'method_3_chi_squared',
+            'N', *COEFFICIENT_COLUMNS,
             'alpha', 'seed', 'replays', 'N_ref',
         ), (
-            (N, *(f'{row.pooled_error:.12g}' for row in methods),
+            (N, *(row.expected_pooled_error for row in methods),
              alpha, methods[0].seed, methods[0].replays, methods[0].N_ref)
             for N, methods in _comparison_by_size(rows)
         ))
@@ -164,7 +166,7 @@ class Report:
 def _coefficient_rows(rows):
     by_case = {}
     for row in rows:
-        by_case.setdefault((row.alpha, row.N), {})[row.method] = row.pooled_error
+        by_case.setdefault((row.alpha, row.N), {})[row.method] = row.expected_pooled_error
     for (alpha, N), coefficients in sorted(by_case.items()):
         yield alpha, N, *(coefficients[method] for method in (1, 2, 3))
 
@@ -194,6 +196,8 @@ def _markdown(experiment, scenario):
         '',
         f'`α = {scenario.alpha:g}`, `koef = {experiment.koef:g}`, `seed = {experiment.seed}`', '',
         f'Границы зафиксированы при `N_ref = {experiment.N_ref}` для всей серии N и α.', '',
+        'Основные сравнительные таблицы и графики показывают `E[D объединённой]`. '
+        'В этом подробном отчёте сохранены также фактические D по наблюдениям.', '',
     ]
     if len(k_values) > 1:
         quotas = ', '.join(
@@ -202,18 +206,18 @@ def _markdown(experiment, scenario):
         )
         lines += [f'Квоты смешанной выборки: {quotas}.', '']
     lines += [
-        '## 1. Результаты χ²', '',
-        'Формула: `χ² = Σ ((p_j - p̂_j) / p_j)²`. '
+        '## 1. Коэффициент D по объединённой выборке', '',
+        'Формула: `D = Σ ((p_j - p̂_j) / p_j)²`. '
         'Здесь p_j — вероятность по чистой модели, p̂_j — доля по всем повторениям.',
         '',
-        '| Метод | Область | Теоретическая вероятность p_j | Экспериментальная вероятность p̂_j | Вклад в χ² |',
+        '| Метод | Область | Теоретическая вероятность p_j | Экспериментальная вероятность p̂_j | Вклад в D |',
         '|---|---|---:|---:|---:|',
     ]
     for method, result in zip(METHOD_LABELS, scenario.methods):
         for label, area in zip(AREA_LABELS, result.areas):
             lines.append(f'| {method} | {label} | {area.p:.8f} | {area.p_hat:.8f} | '
                          f'{area.pooled_contribution:.10f} |')
-        lines.append(f'| **{method}: итог χ²** | — | — | — | **{result.pooled_error:.10f}** |')
+        lines.append(f'| **{method}: итог D** | — | — | — | **{result.pooled_error:.10f}** |')
     lines += [
         '', '## 2. Сравнение теоретического и фактического количества точек', '',
         f'Теоретическое количество рассчитано для всех {replays} повторений. '
@@ -230,7 +234,9 @@ def _markdown(experiment, scenario):
         lines.append(f'| **{method}: всего** | — | **{total:.4f}** | **{total}** | **+0** | **+0.00%** |')
     lines += [
         '', '## 3. Границы и ошибка по повторениям', '',
-        '| Метод | a | b | Средняя D | СКО D | Стандартная ошибка среднего | E[D] при данном α | E[D] при α=0 |',
+        'Средняя D рассчитывается из коэффициентов отдельных повторов. '
+        'Ожидания в этой таблице относятся к одному повтору размера N.', '',
+        '| Метод | a | b | Средняя D | СКО D | Стандартная ошибка среднего | E[D] одного повтора при данном α | E[D] одного повтора при α=0 |',
         '|---|---:|---:|---:|---:|---:|---:|---:|',
     ]
     for method, part, result in zip(METHOD_LABELS, experiment.partitions, scenario.methods):
@@ -240,4 +246,20 @@ def _markdown(experiment, scenario):
         lines.append(f'| {method} | {a:.12g} | {b:.12g} | {result.mean_error:.12g} | '
                      f'{result.std_error:.12g} | {se_text} | {result.expected_error:.12g} | '
                      f'{part.clean_expected_error:.12g} |')
+    lines += [
+        '', '## 4. Ожидание объединённого коэффициента', '',
+        f'Объединённая D использует все {total} наблюдений ({replays} повторов по N={experiment.N}). '
+        'Её математическое ожидание: `E[D объединённой] = A(α) + B(α)/(N × replays)`.', '',
+        '| Метод | Фактическая объединённая D | E[D объединённой] |',
+        '|---|---:|---:|',
+    ]
+    for method, result in zip(METHOD_LABELS, scenario.methods):
+        lines.append(f'| {method} | {result.pooled_error:.12g} | '
+                     f'{result.expected_pooled_error:.12g} |')
+    lines += [
+        '', 'При фиксированных границах, пропорциях смеси, α и числе повторов ожидаемая объединённая D '
+        'уменьшается с N. Отдельные фактические значения могут увеличиваться из-за '
+        'случайного разброса. Добавление шума иногда уменьшает случайное отклонение; '
+        'рост фактической D при каждом увеличении α не гарантирован.',
+    ]
     return '\n'.join(lines) + '\n'
