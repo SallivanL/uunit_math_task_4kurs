@@ -13,7 +13,8 @@ def _caption(experiment, alpha=None):
     k = ', '.join(f'{value:g}' for value in experiment.k_values)
     parameters = f'k={k}, θ={experiment.theta:g}, N={experiment.N}'
     noise = 'чистая модель' if alpha is None else f'α={alpha:g}'
-    return f'{parameters}, {noise}\nЭкстремальные границы при N_ref={experiment.N_ref}'
+    return (f'{parameters}, {noise}\nМетод 1: N_ref={experiment.N_ref}; '
+            f'режим: {experiment.noise_mode}')
 
 
 def _axes(title, xlabel, ylabel):
@@ -177,14 +178,17 @@ def plot_comparison(rows, *, x_axis, fixed_value, k_values, theta):
     k = ', '.join(f'{value:g}' for value in k_values)
     fixed_label = 'α' if x_axis == 'N' else 'N'
     xlabel = 'Размер выборки N' if x_axis == 'N' else 'Уровень шума α'
-    figure.suptitle(f'Средняя фактическая D (теоретическое E[D] — справочно)\n'
+    theoretical_label = ('теоретическое E[D] — справочно' if rows[0].noise_mode == 'gaussian'
+                         else 'adversarial-отбор по фактической D')
+    figure.suptitle(f'Средняя фактическая D ({theoretical_label})\n'
                     f'k={k}, θ={theta:g}, {fixed_label}={fixed_value:g} · '
                     f'Метод 1: N_ref={rows[0].N_ref}, повторений={rows[0].replays}')
     for method, ax in enumerate(axes, 1):
         data = [row for row in rows if row.method == method]
         x = [getattr(row, x_axis) for row in data]
-        ax.plot(x, [row.expected_error for row in data], '--', color='#555555',
-                label='E[D одного повтора]')
+        if rows[0].noise_mode == 'gaussian':
+            ax.plot(x, [row.expected_error for row in data], '--', color='#555555',
+                    label='E[D одного повтора]')
         means = [row.mean_error for row in data]
         if all(row.mean_standard_error is not None for row in data):
             ax.errorbar(x, means, yerr=[1.96 * row.mean_standard_error for row in data],

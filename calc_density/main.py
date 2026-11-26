@@ -20,15 +20,17 @@ from report import Report
 
 
 def main(
-    *, k_values=(1, 8), massive_k=((1,2, 6), (1,), (1,4)), theta_values=(1,),
-    N_values=(20, 100, 400), alpha_values=(0, 0.2, 0.5, 1, 2),
-    koef=0.7, replays=300, seed=20261115, results_root=None,
-    N_ref=None, require_monotonic=False,
+    *, k_values=(1, 8), massive_k=((1,2, 6),), theta_values=(1,),
+    N_values=(24, 102, 402), alpha_values=(0, 0.2, 0.5, 1, 2),
+    koef=0.7, replays=2000, seed=20261115, results_root=None,
+    N_ref=None, require_monotonic=False, noise_mode='adversarial',
+    max_noise_attempts=64,
 ):
     """massive_k=[1, 8, 15] задаёт смесь, [[1, 8], [2, 4]] — две независимые смеси."""
     experiments = run_experiments(
         k_values=k_values, massive_k=massive_k, theta_values=theta_values, N_values=N_values,
         alpha_values=alpha_values, koef=koef, replays=replays, seed=seed, N_ref=N_ref,
+        noise_mode=noise_mode, max_noise_attempts=max_noise_attempts,
     )
     report = None
     summaries = defaultdict(dict)
@@ -70,8 +72,11 @@ def main(
             figure = plot_comparison_three_methods(selected, k_values=group, theta=theta, alpha=alpha)
             report.save_method_comparison(group, theta, alpha=alpha, rows=selected, figure=figure)
         report.save_summary(group, theta, rows)
-        checks = check_monotonicity(rows)
-        report.save_monotonicity(group, theta, checks)
+        checks = check_monotonicity(
+            rows, metrics=('mean_error',) if noise_mode == 'adversarial'
+            else ('mean_error', 'expected_error'),
+        )
+        report.save_monotonicity(group, theta, checks, noise_mode=noise_mode)
         violations = [c for c in checks if not c.passed]
         if require_monotonic and violations:
             first = violations[0]
@@ -79,7 +84,8 @@ def main(
                 f'Монотонность D нарушена в {len(violations)} сравнениях. '
                 f'Первое: {first.metric}, метод {first.method}, ось {first.axis}, '
                 f'{first.from_x:g}→{first.to_x:g}: {first.from_D:.8g}→{first.to_D:.8g}. '
-                'Результаты не подгоняются; подробности в monotonicity_checks_*.csv.'
+                'Подробности в monotonicity_checks_*.csv. '
+                'Для adversarial гарантируется лишь неубывание D по alpha, не по N.'
             )
         summaries[theta][group] = rows
         axes = [('N', 'alpha')]

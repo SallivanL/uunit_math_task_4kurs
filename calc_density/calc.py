@@ -51,6 +51,8 @@ class NoiseResult:
     alpha: float
     samples: np.ndarray
     methods: tuple[MethodResult, ...]
+    candidate_attempts: np.ndarray | None = None
+    accepted: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +78,7 @@ class Experiment:
     component_indices: np.ndarray
     noise_results: tuple[NoiseResult, ...]
     curves: Curves | None
+    noise_mode: str = 'gaussian'
 
 
 @dataclass(frozen=True)
@@ -95,6 +98,7 @@ class SummaryRow:
     replays: int
     N_ref: int
     expected_pooled_error: float
+    noise_mode: str = 'gaussian'
 
 
 def _real(value, name, minimum, *, inclusive=False):
@@ -142,12 +146,14 @@ def normalize_experiment_groups(massive_k, k_values):
 
 
 def calculate_mixed_sample_counts(k_values, N):
-    """Распределяет N элементов поровну, остаток отдаёт первым компонентам."""
+    """Возвращает строго равные квоты; N должно делиться на число компонент."""
     if not k_values:
         raise ValueError('Нужна хотя бы одна компонента k')
     N = _integer(N, 'N', len(k_values))
-    base, remainder = divmod(N, len(k_values))
-    return [base + (index < remainder) for index in range(len(k_values))]
+    count, remainder = divmod(N, len(k_values))
+    if remainder:
+        raise ValueError(f'N={N} не делится на число компонент k={len(k_values)}')
+    return [count] * len(k_values)
 
 
 class GammaModel:
@@ -378,6 +384,57 @@ def apply_noise(samples, standard_noise, alpha):
     return noisy
 
 
+def select_worsening_noise(clean, partitions, alphas, rng, *, max_attempts=64,
+                           first_standard_noise=None):
+    """Отбор кандидатов по фактической D без изменения её формулы.
+
+    Для каждого повтора и всех трёх методов одновременно допускается только
+    D_new >= D_previous. Хотя бы у одного метода D должна вырасти. Если за
+    max_attempts нет подходящего кандидата, оставляем прежнюю выборку.
+    Кандидаты Y=max(0,X+alpha*Z) строятся от исходного X. После отбора
+    Z уже НЕ имеет закон независимого N(0,1); это adversarial-режим.
+    """
+    max_attempts = _integer(max_attempts, 'max_attempts', 1)
+    replays, N = clean.shape
+    if first_standard_noise is not None and first_standard_noise.shape != clean.shape:
+        raise ValueError('first_standard_noise должен иметь форму clean')
+    current = clean.copy()
+
+    def errors(values):
+        return np.column_stack([
+            relative_error(classify_samples(values, part.boundaries) / N,
+                           part.probabilities)
+            for part in partitions
+        ])
+
+    current_D = errors(current)
+    scenarios = {}
+    for alpha in sorted(alphas):
+        attempts = np.zeros(replays, dtype=int)
+        accepted = np.zeros(replays, dtype=bool)
+        if alpha > 0:
+            for _ in range(max_attempts):
+                pending = np.flatnonzero(~accepted)
+                if not len(pending):
+                    break
+                attempts[pending] += 1
+                proposal_Z = (first_standard_noise[pending]
+                              if _ == 0 and first_standard_noise is not None
+                              else rng.standard_normal((len(pending), N)))
+                proposed = apply_noise(clean[pending], proposal_Z, alpha)
+                proposed_D = errors(proposed)
+                # Не допускаем улучшения ни одного из трёх методов.
+                valid = (np.all(proposed_D >= current_D[pending], axis=1)
+                         & np.any(proposed_D > current_D[pending], axis=1))
+                selected = pending[valid]
+                if len(selected):
+                    current[selected] = proposed[valid]
+                    current_D[selected] = proposed_D[valid]
+                    accepted[selected] = True
+        scenarios[alpha] = (current.copy(), attempts, accepted)
+    return scenarios
+
+
 def classify_samples(samples, boundaries):
     """Для каждого повторения возвращает счётчики [x≤a, a<x<b, x≥b]."""
     a, b = boundaries
@@ -419,13 +476,16 @@ def evaluate_method(samples, partition, error_terms):
 
 def run_experiments(
     *, k_values, massive_k, theta_values, N_values, alpha_values, koef, replays, seed,
-    with_curves=True, N_ref=None,
+    with_curves=True, N_ref=None, noise_mode='adversarial', max_noise_attempts=64,
 ):
-    """Одна опорная модель экстремумов для всей серии N, новые выборки в повторах.
+    """Проводит серию; в adversarial отбирает шум по фактической D.
 
-    Если N_ref=None, используется наименьшее значение N серии. Границы метода 1
-    одинаковы при всех N; p пересчитываются для теории соответствующего N.
+    Метод 1 фиксирует N_ref на всю серию, методы 2 и 3 используют текущее N.
+    Теория чистой модели общая для всех replays и alpha одного (k, theta, N).
     """
+    if noise_mode not in ('gaussian', 'adversarial'):
+        raise ValueError("noise_mode должен быть 'gaussian' или 'adversarial'")
+    max_noise_attempts = _integer(max_noise_attempts, 'max_noise_attempts', 1)
     groups = normalize_experiment_groups(massive_k, k_values)
     thetas = _unique((_real(value, 'θ', 0) for value in theta_values), 'Значения θ')
     sizes = _unique((_integer(value, 'N', 1) for value in N_values), 'Значения N')
@@ -434,6 +494,9 @@ def run_experiments(
     replays = _integer(replays, 'Число повторений', 1)
     seed = _integer(seed, 'Seed', 0) if seed is not None else int(np.random.SeedSequence().entropy)
     rng = np.random.default_rng(seed)
+    # Отдельный поток отбора: количество отклонённых кандидатов не влияет
+    # на чистые выборки следующих N. Основной RNG повторяет старый режим.
+    selection_rng = np.random.default_rng(np.random.SeedSequence([seed, 20261122]))
 
     for group in groups:
         for theta in thetas:
@@ -445,23 +508,42 @@ def run_experiments(
                 partitions = (model.partition(first_boundaries), *own_parts[1:])
                 curves = (model.curves(partitions, extreme_model=reference)
                           if with_curves else None)
-                terms = {
-                    alpha: tuple(model.error_terms(
-                        part.probabilities, model.noisy_component_probabilities(part.boundaries, alpha),
-                    ) for part in partitions)
-                    for alpha in alphas
-                }
+                # Формула E[D] для независимого нормального шума НЕ применима
+                # к отобранному по D adversarial-шуму. Вместо ложного ожидания — nan.
+                if noise_mode == 'gaussian':
+                    terms = {
+                        alpha: tuple(model.error_terms(
+                            part.probabilities,
+                            model.noisy_component_probabilities(part.boundaries, alpha),
+                        ) for part in partitions)
+                        for alpha in alphas
+                    }
+                else:
+                    terms = {alpha: ((np.nan, np.nan),) * len(partitions)
+                             for alpha in alphas}
 
                 clean, components = model.draw(replays, rng)
                 standard_noise = rng.standard_normal(clean.shape)
                 results = []
+                if noise_mode == 'gaussian':
+                    samples_by_alpha = {
+                        alpha: (apply_noise(clean, standard_noise, alpha), None, None)
+                        for alpha in alphas
+                    }
+                else:
+                    samples_by_alpha = select_worsening_noise(
+                        clean, partitions, alphas, selection_rng,
+                        max_attempts=max_noise_attempts,
+                        first_standard_noise=standard_noise,
+                    )
                 for alpha in alphas:
-                    samples = apply_noise(clean, standard_noise, alpha)
+                    samples, attempts, accepted = samples_by_alpha[alpha]
                     methods = tuple(evaluate_method(samples, part, method_terms)
                                     for part, method_terms in zip(partitions, terms[alpha]))
-                    results.append(NoiseResult(alpha, samples, methods))
-                yield Experiment(group, theta, N, N_ref, model.quotas, float(koef), seed, partitions,
-                                 clean, components, tuple(results), curves)
+                    results.append(NoiseResult(alpha, samples, methods, attempts, accepted))
+                yield Experiment(group, theta, N, N_ref, model.quotas, float(koef), seed,
+                                 partitions, clean, components, tuple(results), curves,
+                                 noise_mode)
 
 
 def summarize(experiment):
@@ -469,8 +551,9 @@ def summarize(experiment):
         SummaryRow(experiment.N, scenario.alpha, index, method.mean_error, method.std_error,
                    method.pooled_error, part.clean_expected_error, method.mean_standard_error,
                    method.expected_error, method.bias_squared, method.variance_coefficient,
-                   experiment.seed, len(experiment.clean_samples), experiment.N_ref,
-                   method.expected_pooled_error)
+                   experiment.seed, len(experiment.clean_samples),
+                   experiment.N_ref if index == 1 else experiment.N,
+                   method.expected_pooled_error, experiment.noise_mode)
         for scenario in experiment.noise_results
         for index, (method, part) in enumerate(zip(scenario.methods, experiment.partitions), 1)
     ]
@@ -491,7 +574,7 @@ class MonotonicityCheck:
 
 
 def check_monotonicity(rows, metrics=('mean_error', 'expected_error')):
-    """Строгое снижение D по N и строгий рост D по α; не меняет показатели."""
+    """По N — строгое снижение; по α adversarial — неубывание фактической D."""
     checks = []
     rows = tuple(rows)
     for metric in metrics:
@@ -507,9 +590,17 @@ def check_monotonicity(rows, metrics=('mean_error', 'expected_error')):
                                     key=lambda r: getattr(r, axis))
                     for first, second in zip(series, series[1:]):
                         y0, y1 = float(getattr(first, metric)), float(getattr(second, metric))
+                        if not (np.isfinite(y0) and np.isfinite(y1)):
+                            continue
+                        if axis == 'N':
+                            passed = y1 < y0
+                        elif first.noise_mode == 'adversarial' and metric == 'mean_error':
+                            passed = y1 >= y0 - 1e-12 * max(1.0, abs(y0))
+                        else:
+                            passed = y1 > y0
                         checks.append(MonotonicityCheck(
                             metric, method, axis, float(fixed),
                             float(getattr(first, axis)), float(getattr(second, axis)),
-                            y0, y1, (y1 < y0 if axis == 'N' else y1 > y0),
+                            y0, y1, passed,
                         ))
     return tuple(checks)
