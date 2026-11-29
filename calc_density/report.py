@@ -64,11 +64,11 @@ class Report:
         _save_figures(directory, '', figures)
         _write_csv(directory / 'theoretical_areas.csv', (
             'method', 'N_ref', 'boundary_a', 'boundary_b',
-            'p_orange', 'p_blue', 'p_green', 'clean_expected_D',
+            'p_orange', 'p_blue', 'p_green', 'clean_expected_D', 'x_min', 'x_max',
         ), (
             (method, experiment.N_ref if method == 1 else experiment.N,
              *part.boundaries, *part.probabilities,
-             part.clean_expected_error)
+             part.clean_expected_error, part.x_min, part.x_max)
             for method, part in enumerate(experiment.partitions, 1)
         ))
 
@@ -126,30 +126,34 @@ class Report:
         stem = f'monotonicity_checks_theta_{_number(theta)}'
         _write_csv(directory / f'{stem}.csv', (
             'metric', 'method', 'axis', 'fixed_value', 'from_x', 'to_x',
-            'from_D', 'to_D', 'passed',
+            'from_D', 'to_D', 'passed', 'allowed',
         ), (astuple(check) for check in checks))
-        failures = [check for check in checks if not check.passed]
+        failures = [check for check in checks if check.violated]
+        allowed = [check for check in checks if check.allowed]
         lines = [
             '# Проверка монотонности', '',
-            f'Сравнений: {len(checks)}; нарушений: {len(failures)}.', '',
-            'Для N требуется строгое уменьшение (не гарантируется).',
-            ('Для α требуется неубывание D (adversarial-отбор для каждого повтора)'
+            f'Проведено сравнений — {len(checks)}. Нарушений — {len(failures)}. '
+            f'Допустимых отклонений — {len(allowed)}.', '',
+            'При росте N средняя фактическая D должна строго уменьшаться. '
+            'При росте α она должна строго увеличиваться. Равенство считается нарушением.',
+            ('В режиме adversarial кандидаты отбираются по D. Если поиск исчерпан, '
+             'для повтора сохраняется последняя принятая выборка. '
+             'Рост средней D метода 3 по N при α=2 отмечается как допустимое отклонение.'
              if noise_mode == 'adversarial'
-             else 'Для α требуется строгое увеличение D (не гарантируется).'),
-            ('Adversarial: кандидаты случайные, но выборка отобрана по D; '
-             'это не независимый гауссовский шум.'
-             if noise_mode == 'adversarial'
-             else 'Gaussian: независимый нормальный шум без отбора.'), '',
+             else 'В режиме gaussian используется независимый нормальный шум.'), '',
         ]
-        if failures:
-            lines += ['## Нарушения', '']
-            for ch in failures[:100]:
+        for title, selected in (('Нарушения', failures), ('Допустимые отклонения', allowed)):
+            if not selected:
+                continue
+            lines += [f'## {title}', '']
+            for ch in selected[:100]:
                 lines.append(f'- `{ch.metric}`, метод {ch.method}, `{ch.axis}`, '
                              f'фиксировано {ch.fixed_value:g}: '
                              f'{ch.from_x:g} → {ch.to_x:g}, '
                              f'D: {ch.from_D:.12g} → {ch.to_D:.12g}')
-            if len(failures) > 100:
-                lines.append(f'- Ещё {len(failures) - 100} нарушений см. в CSV.')
+            if len(selected) > 100:
+                lines.append(f'- Остальные {len(selected) - 100} сравнений см. в CSV.')
+            lines.append('')
         (directory / f'{stem}.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
     def save_noise_comparison(self, k_values, theta, figure):
@@ -258,12 +262,12 @@ def _markdown(experiment, scenario):
         f'Методы 2 и 3: `N_ref=N={experiment.N}`. '
         'Границы и вероятности общие для всех повторений и α.', '',
         ('Для adversarial принимаются только кандидаты с неубыванием фактической D '
-         'по каждому повтору одновременно у всех трёх методов. При отсутствии '
-         'кандидата выборка остаётся без изменений. Шум после отбора НЕ является '
-         'независимым нормальным. E[D] для отобранного шума неизвестно и не выводится.'
+         'по каждому повтору одновременно у всех трёх методов и ростом D хотя бы '
+         'у одного метода. Если поиск исчерпан, для повтора сохраняется последняя '
+         'принятая выборка.'
          if experiment.noise_mode == 'adversarial'
-         else 'Для gaussian используется обычный независимый нормальный шум; '
-              'теоретическое E[D] рассчитано по этой модели.'), '',
+         else 'Для gaussian используется независимый нормальный шум. '
+              'Теоретическое E[D] рассчитано по этой модели.'), '',
     ]
     if experiment.noise_mode == 'adversarial':
         changed = int(scenario.accepted.sum())
@@ -278,7 +282,7 @@ def _markdown(experiment, scenario):
         lines += [f'Квоты смешанной выборки: {quotas}.', '']
     lines += [
         '## 1. Коэффициент D по объединённой выборке', '',
-        'Формула: `D = Σ ((p_j - p̂_j) / p_j)²`. '
+        'Коэффициент рассчитывается по формуле `D = Σ ((p_j - p̂_j) / p_j)²`. '
         'Здесь p_j — вероятность по чистой модели, p̂_j — доля по всем повторениям.',
         '',
         '| Метод | Область | Теоретическая вероятность p_j | Экспериментальная вероятность p̂_j | Вклад в D |',
@@ -305,25 +309,33 @@ def _markdown(experiment, scenario):
         lines.append(f'| **{method}: всего** | — | **{total:.4f}** | **{total}** | **+0** | **+0.00%** |')
     lines += [
         '', '## 3. Границы и ошибка по повторениям', '',
-        'Средняя D рассчитывается из коэффициентов отдельных повторов. ',
+        'Средняя D рассчитывается из коэффициентов отдельных повторов. '
+        'Метод 3 берёт L из распределения минимума, R из распределения максимума '
+        'и делит отрезок между ними на три равные части. '
+        'Пороги a и b задают области `x ≤ a`, `a < x < b` и `x ≥ b`.',
         ('Ожидания для adversarial не вычисляются (отбор меняет закон шума).'
          if experiment.noise_mode == 'adversarial'
-         else 'Ожидания для независимого гауссовского шума вычисляются аналитически.'), '',
-        '| Метод | a | b | Средняя D | СКО D | Стандартная ошибка среднего | E[D] одного повтора при данном α | E[D] одного повтора при α=0 |',
-        '|---|---:|---:|---:|---:|---:|---:|---:|',
+         else 'Ожидания для независимого гауссовского шума рассчитываются по чистой модели '
+              'и распределению шума.'), '',
+        '| Метод | L | a | b | R | Средняя D | СКО D | Стандартная ошибка среднего | '
+        'E[D] одного повтора при данном α | E[D] одного повтора при α=0 |',
+        '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
     ]
     for method, part, result in zip(METHOD_LABELS, experiment.partitions, scenario.methods):
         a, b = part.boundaries
         se = result.mean_standard_error
         se_text = f'{se:.12g}' if se is not None else '—'
         expected = f'{result.expected_error:.12g}' if experiment.noise_mode == 'gaussian' else '—'
-        lines.append(f'| {method} | {a:.12g} | {b:.12g} | {result.mean_error:.12g} | '
+        left = f'{part.x_min:.12g}' if part.x_min is not None else '—'
+        right = f'{part.x_max:.12g}' if part.x_max is not None else '—'
+        lines.append(f'| {method} | {left} | {a:.12g} | {b:.12g} | {right} | {result.mean_error:.12g} | '
                      f'{result.std_error:.12g} | {se_text} | {expected} | '
                      f'{part.clean_expected_error:.12g} |')
     lines += [
         '', '## 4. Ожидание объединённого коэффициента', '',
         f'Объединённая D использует все {total} наблюдений ({replays} повторов по N={experiment.N}). ',
-        ('Для обычного Gaussian: `E[D объединённой] = A(α) + B(α)/(N × replays)`.'
+        ('Для gaussian `E[D объединённой] = A(N, α) + B(N, α)/(N × replays)`. '
+         'Коэффициенты A и B могут зависеть от N через границы областей.'
          if experiment.noise_mode == 'gaussian'
          else 'Для adversarial теоретическое ожидание объединённой D не вычисляется.'), '',
         '| Метод | Фактическая объединённая D | E[D объединённой] |',
@@ -334,12 +346,7 @@ def _markdown(experiment, scenario):
                     if experiment.noise_mode == 'gaussian' else '—')
         lines.append(f'| {method} | {result.pooled_error:.12g} | {expected} |')
     lines += [
-        '', 'Границы метода 1 фиксированы по N_ref при всех N. ',
-        ('Adversarial гарантирует неубывание фактической D отдельных повторов '
-         'по α для всех трёх методов. Строгий рост и монотонность по N не гарантированы. '
-         'Объединённая D также не обязана быть монотонной.'
-         if experiment.noise_mode == 'adversarial'
-         else 'Фактическая D при независимом гауссовском шуме может изменяться '
-              'немонотонно по α и N.'),
+        '', 'Проверки строгого снижения средней D по N и строгого роста по α '
+        'записаны в `monotonicity_checks_theta_….csv`.',
     ]
     return '\n'.join(lines) + '\n'

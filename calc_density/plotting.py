@@ -9,12 +9,13 @@ COLORS = ('#d98b31', '#438bd0', '#42966d')
 AREA_NAMES = ('Оранжевая', 'Синяя', 'Зелёная')
 
 
-def _caption(experiment, alpha=None):
+def _caption(experiment, alpha=None, *, method=None):
     k = ', '.join(f'{value:g}' for value in experiment.k_values)
     parameters = f'k={k}, θ={experiment.theta:g}, N={experiment.N}'
     noise = 'чистая модель' if alpha is None else f'α={alpha:g}'
-    return (f'{parameters}, {noise}\nМетод 1: N_ref={experiment.N_ref}; '
-            f'режим: {experiment.noise_mode}')
+    reference = (f'Метод 1 использует N_ref={experiment.N_ref}' if method in (None, 1)
+                 else f'N_ref=N={experiment.N}')
+    return f'{parameters}, {noise}\n{reference} · {experiment.noise_mode}'
 
 
 def _axes(title, xlabel, ylabel):
@@ -26,11 +27,22 @@ def _axes(title, xlabel, ylabel):
     return figure, ax
 
 
-def _mark_boundaries(ax, boundaries):
-    for boundary in boundaries:
-        ax.axvline(boundary, color='#444444', linestyle='--', linewidth=1)
-        ax.annotate(f'{boundary:.5g}', xy=(boundary, 0.98), xycoords=('data', 'axes fraction'),
-                    xytext=(4, 0), textcoords='offset points', va='top', fontsize=9)
+def _mark_boundaries(ax, boundaries, *, names=('', ''), linestyle='--'):
+    text_y = 0.89 if linestyle == ':' else 0.98
+    for boundary, name in zip(boundaries, names):
+        ax.axvline(boundary, color='#444444', linestyle=linestyle, linewidth=1)
+        ax.annotate(f'{name}{boundary:.5g}', xy=(boundary, text_y),
+                    xycoords=('data', 'axes fraction'), xytext=(4, 0),
+                    textcoords='offset points', va='top', fontsize=9,
+                    bbox={'facecolor': 'white', 'edgecolor': 'none', 'alpha': 0.85, 'pad': 1})
+
+
+def _mark_partition(ax, part):
+    if part.x_min is None:
+        _mark_boundaries(ax, part.boundaries)
+    else:
+        _mark_boundaries(ax, part.boundaries, names=('a = ', 'b = '))
+        _mark_boundaries(ax, (part.x_min, part.x_max), names=('L = ', 'R = '), linestyle=':')
 
 
 def plot_densities(experiment, method):
@@ -38,12 +50,13 @@ def plot_densities(experiment, method):
     curves = experiment.curves
     title = {
         1: f'Метод 1 · площади хвостов = {experiment.koef:.0%}',
-        3: 'Метод 3 · равные интервалы расчётного диапазона',
+        3: 'Метод 3 · три равных отрезка между границами L и R',
     }[method]
-    figure, ax = _axes(f'{title}\n{_caption(experiment)}', 'x', 'Плотность')
+    figure, ax = _axes(f'{title}\n{_caption(experiment, method=method)}', 'x', 'Плотность')
     x = curves.x
-    ax.plot(x, curves.maximum_density, label=r'$f_{\max}(x)$ — максимум')
-    ax.plot(x, curves.minimum_density, label=r'$f_{\min}(x)$ — минимум')
+    if method == 1:
+        ax.plot(x, curves.maximum_density, label=r'$f_{\max}(x)$ — максимум')
+        ax.plot(x, curves.minimum_density, label=r'$f_{\min}(x)$ — минимум')
     ax.plot(x, curves.density, label=r'$f(x)$ — исходное распределение')
     a, b = part.boundaries
     masks = (x <= a, (x >= a) & (x <= b), x >= b)
@@ -52,8 +65,8 @@ def plot_densities(experiment, method):
         layers = (curves.density,) * 3
     for mask, density, color in zip(masks, layers, COLORS):
         ax.fill_between(x, 0, density, where=mask, color=color, alpha=0.24)
-    _mark_boundaries(ax, part.boundaries)
-    ax.set(xlim=(0, part.x_max or x[-1]), ylim=(0, None))
+    _mark_partition(ax, part)
+    ax.set(xlim=(0, x[-1]), ylim=(0, None))
     ax.legend(loc='center right')
     return figure
 
@@ -61,19 +74,20 @@ def plot_densities(experiment, method):
 def plot_cdf(experiment, method):
     part = experiment.partitions[method - 1]
     curves = experiment.curves
-    figure, ax = _axes(f'Метод {method} · границы на CDF\n{_caption(experiment)}', 'x', 'F(x)')
+    caption = _caption(experiment, method=method)
+    figure, ax = _axes(f'Метод {method} · границы на CDF\n{caption}', 'x', 'F(x)')
     ax.plot(np.r_[0, curves.x], np.r_[0, curves.cdf])
     for boundary, level in zip(part.boundaries, part.cdf_levels):
         ax.plot([0, boundary, boundary], [level, level, 0], '--', color='#888888', linewidth=1)
         ax.scatter(boundary, level, color='#333333', zorder=3)
-    _mark_boundaries(ax, part.boundaries)
-    ax.set(xlim=(0, part.x_max or curves.x[-1]), ylim=(0, 1.08))
+    _mark_partition(ax, part)
+    ax.set(xlim=(0, curves.x[-1]), ylim=(0, 1.08))
     return figure
 
 
 def plot_probabilities(experiment, method, scenario=None):
     part = experiment.partitions[method - 1]
-    caption = _caption(experiment, None if scenario is None else scenario.alpha)
+    caption = _caption(experiment, None if scenario is None else scenario.alpha, method=method)
     figure, ax = _axes(f'Метод {method} · доли наблюдений\n{caption}', 'Область', 'Доля')
     positions = np.arange(3)
     if scenario is None:
@@ -104,14 +118,24 @@ def plot_replay_histogram(experiment, scenario):
 
 
 def plot_replays(experiment, scenario, method):
+    part = experiment.partitions[method - 1]
     result = scenario.methods[method - 1]
     counts = result.counts
-    caption = _caption(experiment, scenario.alpha)
+    caption = _caption(experiment, scenario.alpha, method=method)
+    area_names = AREA_NAMES
+    if method == 3:
+        a, b = part.boundaries
+        caption = f'{caption}\nОпоры L={part.x_min:.5g}, R={part.x_max:.5g}'
+        area_names = (
+            f'{AREA_NAMES[0]} · x ≤ {a:.5g}',
+            f'{AREA_NAMES[1]} · {a:.5g} < x < {b:.5g}',
+            f'{AREA_NAMES[2]} · x ≥ {b:.5g}',
+        )
     figure, ax = _axes(f'Метод {method} · повторения\n{caption}',
                        'Номер повторения', 'Доля')
     positions = np.arange(1, len(counts) + 1)
     for offset, color, name, group, fractions in zip(
-        (-0.24, 0, 0.24), COLORS, AREA_NAMES, counts.T, result.fractions.T
+        (-0.24, 0, 0.24), COLORS, area_names, counts.T, result.fractions.T
     ):
         if len(counts) > 20:
             # Все столбцы одной области рисуем одной коллекцией.

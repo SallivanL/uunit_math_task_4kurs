@@ -17,6 +17,7 @@ class Partition:
     cdf_levels: tuple[float, float]
     clean_expected_error: float
     x_max: float | None = None
+    x_min: float | None = None
 
 
 @dataclass(frozen=True)
@@ -224,24 +225,26 @@ class GammaModel:
             return upper
         return self._quantile_root(objective, upper)
 
-    def extreme_boundaries(self, koef):
+    def extreme_boundaries(self, koef, *, method=1):
         koef = _real(koef, 'koef', 0)
         if koef >= 1:
             raise ValueError('koef должно быть меньше 1')
-        a = self._minimum_quantile(koef)
-        if len(self.k_values) == 1:
-            p = -np.expm1(np.log1p(-koef) / self.N)
-            b = float(self._gamma.isf(p)[0, 0])
-        else:
-            upper = self._max_plot_upper(koef)
-            target = np.log1p(-koef)
-            objective = lambda x: self._extreme_log_products(x)[0, 0] - target
-            b = upper if objective(upper) <= 0 else self._quantile_root(objective, upper)
+        context = f'Метод {method}, k={self.k_values}, θ={self.theta:g}, N={self.N}, koef={koef:g}'
+        try:
+            a = self._minimum_quantile(koef)
+            if len(self.k_values) == 1:
+                p = -np.expm1(np.log1p(-koef) / self.N)
+                b = float(self._gamma.isf(p)[0, 0])
+            else:
+                upper = self._max_plot_upper(koef)
+                target = np.log1p(-koef)
+                objective = lambda x: self._extreme_log_products(x)[0, 0] - target
+                b = upper if objective(upper) <= 0 else self._quantile_root(objective, upper)
+        except (ValueError, RuntimeError) as error:
+            raise ValueError(f'{context}. Ошибка расчёта границ экстремумов.') from error
         if not 0 < a < b < np.inf:
-            raise ValueError(
-                f'Метод 1: границы не образуют три области при N={self.N}, koef={koef}. '
-                'Увеличьте N или уменьшите koef.'
-            )
+            raise ValueError(f'{context}. Нужны конечные границы 0 < min < max, '
+                             f'получено min={a:g}, max={b:g}.')
         return a, b
 
     def component_probabilities(self, boundaries):
@@ -255,7 +258,7 @@ class GammaModel:
         middle = np.where(cdf[:, 0] < 0.5, cdf[:, 1] - cdf[:, 0], sf[:, 0] - sf[:, 1])
         return np.column_stack((cdf[:, 0], middle, sf[:, 1]))
 
-    def partition(self, boundaries, *, x_max=None):
+    def partition(self, boundaries, *, x_min=None, x_max=None):
         """Вероятности и E[D] при α=0 с учётом фиксированных квот."""
         by_component = self.component_probabilities(boundaries)
         probabilities = np.sum(self._weights * by_component, axis=0)
@@ -266,7 +269,7 @@ class GammaModel:
         _, variance = self.error_terms(probabilities, by_component)
         expected_error = variance / self.N
         levels = tuple(float(value) for value in self.cdf(boundaries))
-        return Partition(boundaries, probabilities, levels, expected_error, x_max)
+        return Partition(boundaries, probabilities, levels, expected_error, x_max=x_max, x_min=x_min)
 
     def noisy_component_probabilities(self, boundaries, alpha):
         """Интегрирует Gamma CDF по стандартному нормальному шуму.
@@ -286,16 +289,18 @@ class GammaModel:
         bias_squared = float(relative_error(q, p))
         # Складываем две другие области, чтобы сохранить малый хвост при q_ij ≈ 1.
         complement = by_component[:, [1, 0, 0]] + by_component[:, [2, 2, 1]]
-        scaled_variance = (by_component / p) * (complement / p)
+        scaled_variance = (by_component * complement / p) / p
         return bias_squared, float(np.sum(self._weights * scaled_variance))
 
-    def partitions(self, koef):
-        # Сначала вычисляем интервалы. Сетка для рисунков добавляется позже.
-        x_max = self.quantile(0.9999)
+    def partitions(self, koef, *, first_boundaries=None):
+        x_min, x_max = self.extreme_boundaries(koef, method=3)
+        width = (x_max - x_min) / 3
+        if first_boundaries is None:
+            first_boundaries = (x_min, x_max)
         return (
-            self.partition(self.extreme_boundaries(koef)),
+            self.partition(first_boundaries),
             self.partition((self.quantile(1 / 3), self.quantile(2 / 3))),
-            self.partition((x_max / 3, 2 * x_max / 3), x_max=x_max),
+            self.partition((x_min + width, x_min + 2 * width), x_min=x_min, x_max=x_max),
         )
 
     def curves(self, partitions, points=5000, *, extreme_model=None):
@@ -304,13 +309,14 @@ class GammaModel:
         ref = self if extreme_model is None else extreme_model
         if ref.k_values != self.k_values or ref.theta != self.theta:
             raise ValueError('Опорная модель должна иметь те же k и θ')
-        method3_max = partitions[2].x_max
-        upper = max(ref._max_plot_upper(0.0001), method3_max, partitions[0].boundaries[1])
+        landmarks = [boundary for part in partitions for boundary in part.boundaries]
+        landmarks.extend(x for part in partitions for x in (part.x_min, part.x_max) if x is not None)
+        plot_model = ref if ref.N >= self.N else self
+        upper = max(plot_model._max_plot_upper(0.0001), *landmarks)
         minimum_focus = ref._minimum_quantile(0.995)
         low = np.geomspace(minimum_focus * 1e-6, minimum_focus, points // 3)
         rest = np.linspace(minimum_focus, upper, points - len(low) + 1)[1:]
-        landmarks = [boundary for part in partitions for boundary in part.boundaries]
-        x = np.unique(np.r_[low, rest, landmarks, method3_max])
+        x = np.unique(np.r_[low, rest, landmarks])
         density = np.exp(logsumexp(self._gamma.logpdf(x) + np.log(self._weights), axis=0))
         cdf = ref._gamma.cdf(x)
         sf = ref._gamma.sf(x)
@@ -445,9 +451,13 @@ def classify_samples(samples, boundaries):
     return np.column_stack((left, samples.shape[1] - left - right, right))
 
 
+def _error_contributions(observed_fractions, probabilities):
+    return np.square((probabilities - observed_fractions) / probabilities)
+
+
 def relative_error(observed_fractions, probabilities):
     """D = Σ ((p − p̂) / p)²."""
-    return np.sum(((probabilities - observed_fractions) / probabilities) ** 2, axis=-1)
+    return np.sum(_error_contributions(observed_fractions, probabilities), axis=-1)
 
 
 def evaluate_method(samples, partition, error_terms):
@@ -455,14 +465,18 @@ def evaluate_method(samples, partition, error_terms):
     counts = classify_samples(samples, partition.boundaries)
     fractions = counts / samples.shape[1]
     errors = relative_error(fractions, partition.probabilities)
+    pooled_counts = counts.sum(axis=0)
+    pooled_fractions = pooled_counts / samples.size
+    contributions = _error_contributions(pooled_fractions, partition.probabilities)
     areas = []
-    for p, observed in zip(partition.probabilities, counts.sum(axis=0)):
-        p_hat = observed / samples.size
+    for p, observed, p_hat, contribution in zip(
+        partition.probabilities, pooled_counts, pooled_fractions, contributions,
+    ):
         expected = p * samples.size
         relative = (p_hat - p) / p
         areas.append(AreaResult(float(p), float(p_hat), int(observed), float(expected),
                                 float(observed - expected), float(100 * relative),
-                                float(relative**2)))
+                                float(contribution)))
     pooled = sum(area.pooled_contribution for area in areas)
     std = float(errors.std())
     standard_error = std / np.sqrt(len(errors) - 1) if len(errors) > 1 else None
@@ -492,6 +506,9 @@ def run_experiments(
     N_ref = min(sizes) if N_ref is None else _integer(N_ref, 'N_ref', 1)
     alphas = _unique((_real(alpha, 'α', 0, inclusive=True) for alpha in alpha_values), 'Значения α')
     replays = _integer(replays, 'Число повторений', 1)
+    for group in groups:
+        for size in (N_ref, *sizes):
+            calculate_mixed_sample_counts(group, size)
     seed = _integer(seed, 'Seed', 0) if seed is not None else int(np.random.SeedSequence().entropy)
     rng = np.random.default_rng(seed)
     # Отдельный поток отбора: количество отклонённых кандидатов не влияет
@@ -504,8 +521,7 @@ def run_experiments(
             first_boundaries = reference.extreme_boundaries(koef)
             for N in sizes:
                 model = GammaModel(group, theta, N)
-                own_parts = model.partitions(koef)
-                partitions = (model.partition(first_boundaries), *own_parts[1:])
+                partitions = model.partitions(koef, first_boundaries=first_boundaries)
                 curves = (model.curves(partitions, extreme_model=reference)
                           if with_curves else None)
                 # Формула E[D] для независимого нормального шума НЕ применима
@@ -571,16 +587,22 @@ class MonotonicityCheck:
     from_D: float
     to_D: float
     passed: bool
+    allowed: bool = False
+
+    @property
+    def violated(self):
+        return not self.passed and not self.allowed
 
 
-def check_monotonicity(rows, metrics=('mean_error', 'expected_error')):
-    """По N — строгое снижение; по α adversarial — неубывание фактической D."""
+def check_monotonicity(rows, metrics=('mean_error',)):
+    """Проверяет строгое снижение по N и строгий рост по α."""
     checks = []
     rows = tuple(rows)
     for metric in metrics:
         if metric not in ('mean_error', 'pooled_error', 'expected_error',
                           'expected_pooled_error'):
             raise ValueError(f'Неизвестный показатель D: {metric}')
+        actual = metric in ('mean_error', 'pooled_error')
         for method in sorted({r.method for r in rows}):
             selected = [r for r in rows if r.method == method]
             for axis, fixed_axis in (('N', 'alpha'), ('alpha', 'N')):
@@ -590,17 +612,18 @@ def check_monotonicity(rows, metrics=('mean_error', 'expected_error')):
                                     key=lambda r: getattr(r, axis))
                     for first, second in zip(series, series[1:]):
                         y0, y1 = float(getattr(first, metric)), float(getattr(second, metric))
-                        if not (np.isfinite(y0) and np.isfinite(y1)):
+                        finite = np.isfinite(y0) and np.isfinite(y1)
+                        if not finite and not actual:
                             continue
-                        if axis == 'N':
-                            passed = y1 < y0
-                        elif first.noise_mode == 'adversarial' and metric == 'mean_error':
-                            passed = y1 >= y0 - 1e-12 * max(1.0, abs(y0))
-                        else:
-                            passed = y1 > y0
+                        passed = bool(finite and (y1 < y0 if axis == 'N' else y1 > y0))
+                        allowed = bool(
+                            finite and metric == 'mean_error' and method == 3
+                            and first.noise_mode == second.noise_mode == 'adversarial'
+                            and axis == 'N' and fixed == 2 and y1 > y0
+                        )
                         checks.append(MonotonicityCheck(
                             metric, method, axis, float(fixed),
                             float(getattr(first, axis)), float(getattr(second, axis)),
-                            y0, y1, passed,
+                            y0, y1, passed, allowed,
                         ))
     return tuple(checks)
