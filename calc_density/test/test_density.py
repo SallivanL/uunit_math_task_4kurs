@@ -319,11 +319,21 @@ class ReportTests(unittest.TestCase):
             )
             for graph in theoretical_graphs:
                 self.assertTrue((theory / f'{graph}.png').is_file(), graph)
-            base_graphs = {'initial_histogram', 'actual_D_by_replay'}
+            base_graphs = {
+                'initial_histogram', 'actual_D_by_replay', 'initial_graphs',
+                'method_2_cdf', 'method_3_cdf',
+            }
             base_graphs.update(f'method_{method}_replay_histograms' for method in (1, 2, 3))
+            base_graphs.update(f'method_{method}_observed_probabilities' for method in (1, 2, 3))
             for graph in base_graphs:
                 self.assertTrue((path / f'{graph}{suffix}.png').is_file(), graph)
                 self.assertTrue((noisy_path / f'{graph}{suffix}.png').is_file(), graph)
+            for method in (2, 3):
+                cdf = (theory / f'method_{method}_cdf.png').read_bytes()
+                for scenario_dir in (path, noisy_path):
+                    self.assertEqual((scenario_dir / f'method_{method}_cdf{suffix}.png').read_bytes(), cdf)
+                    old_name = f'method_{method}_histogram_with_boundaries{suffix}.png'
+                    self.assertFalse((scenario_dir / old_name).exists())
             self.assertTrue((path / 'report_k_1_8_15_theta_2_N_24.md').is_file())
             self.assertTrue((group / 'alpha_0' / 'comparison_three_methods_theta_1.png').is_file())
             self.assertTrue((group / 'noise_comparison_theta_1.png').is_file())
@@ -457,6 +467,11 @@ class ReportTests(unittest.TestCase):
                     if len(x := line.get_xdata()) == 2 and x[0] == x[1]
                 }
                 self.assertTrue({third.x_min, *third.boundaries, third.x_max} <= vertical_lines)
+            for method in (2, 3):
+                ax = plot_cdf(clean_case, method).axes[0]
+                part = clean_case.partitions[method - 1]
+                points = [collection.get_offsets()[0] for collection in ax.collections]
+                np.testing.assert_array_equal(points, list(zip(part.boundaries, part.cdf_levels)))
             raw_values = np.array([float(sample['noisy']) for sample in clean])
             for number in (1, 2, 3):
                 method_areas = [area for area in areas if area['method'] == f'Метод {number}']
@@ -546,6 +561,18 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(accepted['passed'], 'False')
             self.assertIn('Нарушений — 0. Допустимых отклонений — 1.',
                           path.with_suffix('.md').read_text(encoding='utf-8'))
+
+    def test_single_alpha_exports_three_graphs_for_each_method(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('matplotlib.figure.Figure.savefig') as save:
+            root = main(massive_k=[8], N_values=(24,), alpha_values=(0,), replays=2,
+                        results_root=tmp)
+        directory = root / 'k_8' / 'alpha_0' / 'N_24'
+        actual = {call.args[0].name for call in save.call_args_list if call.args[0].parent == directory}
+        method_graphs = ('initial_graphs', 'method_2_cdf', 'method_3_cdf')
+        expected = {'initial_histogram', 'actual_D_by_replay', *method_graphs}
+        expected.update(f'method_{method}_{kind}' for method in (1, 2, 3)
+                        for kind in ('replay_histograms', 'observed_probabilities'))
+        self.assertEqual(actual, {f'{name}_k_8_theta_1_N_24.png' for name in expected})
 
     @staticmethod
     def read_csv(path: Path):

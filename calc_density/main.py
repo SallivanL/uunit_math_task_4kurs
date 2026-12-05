@@ -52,17 +52,19 @@ def main(
             report.save_theory(case, theory_figures)
             for scenario in case.noise_results:
                 figures = {
+                    'initial_graphs': theory_figures['initial_graphs'],
                     'initial_histogram': plot_replay_histogram(case, scenario),
                     'actual_D_by_replay': plot_replay_errors(case, scenario),
+                    'method_2_cdf': theory_figures['method_2_cdf'],
+                    'method_3_cdf': theory_figures['method_3_cdf'],
                 }
                 for method in range(1, 4):
                     figures[f'method_{method}_replay_histograms'] = (
                         plot_replays(case, scenario, method)
                     )
-                    if len(alphas) > 1:
-                        figures[f'method_{method}_observed_probabilities'] = (
-                            plot_probabilities(case, method, scenario)
-                        )
+                    figures[f'method_{method}_observed_probabilities'] = (
+                        plot_probabilities(case, method, scenario)
+                    )
                 report.save_scenario(case, scenario, figures)
             rows.extend(summarize(case))
 
