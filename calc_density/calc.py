@@ -1,7 +1,9 @@
 """Гамма-смесь, границы по порядковым статистикам и расхождение долей."""
 
 from dataclasses import dataclass
+from itertools import groupby, pairwise
 from numbers import Integral, Real
+from operator import attrgetter
 
 import numpy as np
 from scipy.optimize import brentq
@@ -27,6 +29,10 @@ class TheoryResult:
     probabilities: np.ndarray
     error: float
 
+    @property
+    def contributions(self):
+        return relative_contributions(self.mixture_probabilities, self.probabilities)
+
 
 @dataclass(frozen=True)
 class NoiseResult:
@@ -41,15 +47,10 @@ class NoiseResult:
     errors: np.ndarray
     mean_error: float
     std_error: float
-    integral_errors: np.ndarray
+    contributions: np.ndarray
     effective_alphas: np.ndarray
     candidate_attempts: np.ndarray | None = None
     accepted: np.ndarray | None = None
-
-    @property
-    def mean_integral_error(self):
-        scale = max(1.0, self.integral_errors.max())
-        return float(scale * (self.integral_errors / scale).mean())
 
 
 @dataclass(frozen=True)
@@ -73,10 +74,10 @@ class SummaryRow:
     theoretical_error: float
     mean_error: float
     std_error: float
-    mean_integral_error: float
     seed: int
     replays: int
     noise_mode: str
+    fallback_count: int = 0
 
 
 def _real(value, name, minimum, *, inclusive=False):
@@ -245,13 +246,14 @@ class GammaModel:
         )
 
     def draw(self, replays, rng):
-        samples = np.concatenate([
-            rng.gamma(k, self.theta, size=(replays, count))
-            for k, count in zip(self.k_values, self.quotas)
-        ], axis=1)
-        labels = np.broadcast_to(np.repeat(np.arange(len(self.quotas)), self.quotas), samples.shape)
-        order = rng.permuted(np.broadcast_to(np.arange(self.N), samples.shape), axis=1)
-        return np.take_along_axis(samples, order, axis=1), np.take_along_axis(labels, order, axis=1)
+        """Перемешиваем квоты и применяем обратную функцию каждой компоненты."""
+        components = np.repeat(np.arange(len(self.quotas)), self.quotas)
+        labels = rng.permuted(np.broadcast_to(components, (replays, self.N)), axis=1)
+        uniform = rng.random(labels.shape)
+        # random выдаёт [0, 1). Для обратного преобразования исключаем ноль.
+        uniform[uniform == 0] = np.nextafter(0., 1.)
+        samples = self.theta * gammaincinv(self._shapes[labels], uniform)
+        return samples, labels
 
 
 def _add_noise(samples, standard_noise, alpha):
@@ -288,10 +290,14 @@ def classify_samples(samples, boundaries):
     return _count_areas(samples, boundaries)
 
 
-def relative_error(observed_fractions, probabilities):
-    """Сумма абсолютных относительных отклонений Σ |p̂ᵢ − pᵢ| / pᵢ."""
+def relative_contributions(observed_fractions, probabilities):
+    """Вклады трёх интервалов в Δ или DΣ."""
     p = np.asarray(probabilities)
-    return np.sum(np.abs(observed_fractions - p) / p, axis=-1)
+    return np.abs(observed_fractions - p) / p
+
+
+def relative_error(observed_fractions, probabilities):
+    return relative_contributions(observed_fractions, probabilities).sum(axis=-1)
 
 
 @dataclass(frozen=True)
@@ -302,8 +308,8 @@ class _ReplayEvaluation:
     counts: np.ndarray
     fractions: np.ndarray
     probabilities: np.ndarray
+    contributions: np.ndarray
     errors: np.ndarray
-    integral_errors: np.ndarray
 
 
 def _evaluate_replays(samples, theory):
@@ -322,18 +328,16 @@ def _evaluate_replays(samples, theory):
         probabilities = _gamma_probabilities(theory.shape, theory.scale, boundaries)
         counts = _count_areas(samples, boundaries)
         fractions = counts / samples.shape[1]
-        errors = relative_error(fractions, probabilities)
-        fitted_probabilities = _gamma_probabilities(shapes, scales, boundaries)
-        integral_errors = relative_error(fitted_probabilities, probabilities)
+        contributions = relative_contributions(fractions, probabilities)
+        errors = contributions.sum(axis=1)
 
     valid = (
         (variance > 0) & _ordered_boundaries(boundaries)
         & np.all(probabilities > 0, axis=1) & np.isfinite(errors)
-        & np.isfinite(integral_errors)
     )
     return _ReplayEvaluation(
-        shapes, scales, boundaries, counts, fractions, probabilities,
-        np.where(valid, errors, np.nan), np.where(valid, integral_errors, np.nan),
+        shapes, scales, boundaries, counts, fractions, probabilities, contributions,
+        np.where(valid, errors, np.nan),
     )
 
 
@@ -341,11 +345,16 @@ def _scenario(samples, alpha, theory, effective_alphas, *, context, attempts=Non
     evaluated = _evaluate_replays(samples, theory)
     undefined = np.flatnonzero(~np.isfinite(evaluated.errors))
     if undefined.size:
-        raise ValueError(
-            f'{context}, α={alpha:g}, повтор {undefined[0] + 1}: '
-            'для оценки гаммы нужны конечная выборка с положительной дисперсией, '
-            'упорядоченные границы и конечное расхождение'
-        )
+        j = undefined[0]
+        if not np.all(np.isfinite(samples[j])):
+            reason = 'выборка содержит неконечные значения'
+        elif np.ptp(samples[j]) == 0:
+            reason = 'нулевая дисперсия выборки'
+        elif not _ordered_boundaries(evaluated.boundaries[j]):
+            reason = 'некорректные границы гамма-распределения'
+        else:
+            reason = f'недопустимые вероятности эталона или Δ, p={evaluated.probabilities[j]}'
+        raise ValueError(f'{context}, α={alpha:g}, повтор {j + 1}: {reason}')
 
     error_scale = max(1.0, evaluated.errors.max())
     scaled_errors = evaluated.errors / error_scale
@@ -361,7 +370,7 @@ def _scenario(samples, alpha, theory, effective_alphas, *, context, attempts=Non
         errors=evaluated.errors,
         mean_error=float(error_scale * scaled_errors.mean()),
         std_error=float(error_scale * scaled_errors.std()),
-        integral_errors=evaluated.integral_errors,
+        contributions=evaluated.contributions,
         effective_alphas=effective_alphas,
         candidate_attempts=attempts,
         accepted=accepted,
@@ -460,8 +469,41 @@ def summarize(experiment):
     return [
         SummaryRow(
             experiment.N, scenario.alpha, experiment.theory.error, scenario.mean_error,
-            scenario.std_error, scenario.mean_integral_error, experiment.seed,
-            len(experiment.clean_samples), experiment.noise_mode,
+            scenario.std_error, experiment.seed, len(experiment.clean_samples), experiment.noise_mode,
+            int(np.count_nonzero(scenario.effective_alphas != scenario.alpha)),
         )
         for scenario in experiment.noise_results
     ]
+
+
+@dataclass(frozen=True)
+class TrendCheck:
+    axis: str
+    first: SummaryRow
+    second: SummaryRow | None
+    metric: str
+
+    @property
+    def status(self):
+        if self.second is None:
+            return 'insufficient'
+        if self.metric == 'std_error' and min(self.first.replays, self.second.replays) < 2:
+            return 'insufficient'
+        a = getattr(self.first, self.metric)
+        b = getattr(self.second, self.metric)
+        passed = b > a if self.axis == 'alpha' else b < a
+        return 'pass' if passed else 'fail'
+
+
+def check_monotonicity(rows):
+    """Строгие сравнения соседних точек одной группы k, θ до округления."""
+    checks = []
+    for axis, fixed in (('alpha', 'N'), ('N', 'alpha')):
+        ordered = sorted(rows, key=attrgetter(fixed, axis))
+        for _, series in groupby(ordered, key=attrgetter(fixed)):
+            points = list(series)
+            pairs = pairwise(points) if len(points) > 1 else [(points[0], None)]
+            for first, second in pairs:
+                for metric in ('mean_error', 'std_error'):
+                    checks.append(TrendCheck(axis, first, second, metric))
+    return checks

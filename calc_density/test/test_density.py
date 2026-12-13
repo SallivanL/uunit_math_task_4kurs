@@ -9,7 +9,8 @@ import numpy as np
 from scipy.integrate import quad
 from scipy.stats import gamma
 
-from calc import classify_samples, relative_error, run_experiments
+from calc import (GammaModel, SummaryRow, check_monotonicity, classify_samples, relative_error,
+                  run_experiments)
 from main import main
 from plotting import plot_boundaries, plot_d_comparison, plot_sample_histogram
 
@@ -108,18 +109,29 @@ class CalculationTests(unittest.TestCase):
                 self.assertAlmostEqual(
                     scenario.errors[index], sum(abs(counts / case.N - probabilities) / probabilities),
                 )
-                if index == 0:
-                    fitted = gamma(shape, scale=scale)
-                    reference = gamma(case.theory.shape, scale=case.theory.scale)
-                    fitted_masses = integrate_intervals(fitted.pdf, (a, b))
-                    reference_masses = integrate_intervals(reference.pdf, (a, b))
-                    self.assertAlmostEqual(
-                        scenario.integral_errors[index],
-                        np.sum(np.abs(fitted_masses - reference_masses) / reference_masses),
-                    )
+                np.testing.assert_allclose(scenario.contributions[index],
+                                           abs(counts / case.N - probabilities) / probabilities)
             self.assertAlmostEqual(scenario.mean_error, scenario.errors.mean())
             self.assertAlmostEqual(scenario.std_error, scenario.errors.std())
-            self.assertAlmostEqual(scenario.mean_integral_error, scenario.integral_errors.mean())
+
+    def test_inverse_transform_for_each_component(self):
+        model = GammaModel((1, 2, 6), 2, 24)
+        samples, labels = model.draw(3, np.random.default_rng(42))
+        replay_rng = np.random.default_rng(42)
+        replay_rng.permuted(np.broadcast_to(np.repeat(np.arange(3), 8), (3, 24)), axis=1)
+        uniform = replay_rng.random((3, 24))
+        np.testing.assert_allclose(gamma.cdf(samples, np.array([1, 2, 6])[labels], scale=2),
+                                   uniform)
+
+    def test_old_example_matches_the_three_integrals(self):
+        reference = gamma(27 / 23, scale=23 / 9)
+        p = integrate_intervals(reference.pdf, (0.3465080573764192, 6.053692166578364))
+        self.assertAlmostEqual(relative_error(np.array([4, 17, 3]) / 24, p), 1.1461234423685183)
+
+    def test_zero_variance_identifies_the_replay(self):
+        with patch('calc.GammaModel.draw', return_value=(np.ones((2, 24)), None)):
+            with self.assertRaisesRegex(ValueError, 'N=24, α=0, повтор 1: нулевая дисперсия'):
+                make_case(replays=2, noise_mode='gaussian', alpha_values=(0,))
 
     def test_classification_counts_boundary_values_once(self):
         samples = np.array([[0, 1, 2, 3, 4], [0, 1, 2, 3, 4]])
@@ -172,8 +184,31 @@ class CalculationTests(unittest.TestCase):
                 make_case(**settings)
 
 
+class TrendTests(unittest.TestCase):
+    @staticmethod
+    def point(n, alpha, mean, std, repeats=10):
+        return SummaryRow(n, alpha, 0, mean, std, 42, repeats, 'adversarial')
+
+    def test_both_metrics_in_both_directions_even_for_unsorted_points(self):
+        rows = [self.point(48, 1, 2, 1), self.point(24, 0, 3, 2),
+                self.point(24, 1, 4, 3), self.point(48, 0, 1, 0.5)]
+        checks = check_monotonicity(rows)
+        self.assertEqual(len(checks), 8)
+        self.assertEqual({check.status for check in checks}, {'pass'})
+
+    def test_strict_comparisons_and_missing_directions(self):
+        rows = [self.point(10, 0, 1, 2), self.point(10, 1, 1, 1),
+                self.point(10, 2, 1 + 1e-12, 1)]
+        checks = check_monotonicity(rows)
+        self.assertEqual([c.status for c in checks if c.axis == 'alpha'],
+                         ['fail', 'fail', 'pass', 'fail'])
+        self.assertEqual({c.status for c in checks if c.axis == 'N'}, {'insufficient'})
+        checks = check_monotonicity([self.point(10, 1, 1, 2, 1), self.point(20, 1, 2, 1, 1)])
+        self.assertEqual([c.status for c in checks if c.axis == 'N'], ['fail', 'insufficient'])
+
+
 class ReportTests(unittest.TestCase):
-    def test_each_k_folder_has_one_d_plot_and_csv_with_the_same_points(self):
+    def test_each_group_exports_consistent_delta_tables_plots_and_trends(self):
         sizes = (12, 6)
         alphas = (0.5, 0)
         groups = ((1,), (1, 2, 6))
@@ -181,15 +216,14 @@ class ReportTests(unittest.TestCase):
 
         def capture_comparison(rows, *, k_values, theta):
             figure = plot_d_comparison(rows, k_values=k_values, theta=theta)
-            ax, = figure.axes
-            self.assertEqual(len(ax.lines), len(alphas))
-            points = {}
-            for line in ax.lines:
-                alpha = float(line.get_label().removeprefix('α='))
-                self.assertEqual(list(line.get_xdata()), sorted(sizes))
-                for N, value in zip(line.get_xdata(), line.get_ydata(), strict=True):
-                    points[N, alpha] = value
-            plotted[k_values] = points
+            self.assertEqual(len(figure.axes), 2)
+            for metric, ax in zip(('mean_delta', 'std_delta'), figure.axes, strict=True):
+                self.assertEqual(len(ax.lines), len(alphas))
+                for line in ax.lines:
+                    alpha = float(line.get_label().removeprefix('α='))
+                    self.assertEqual(list(line.get_xdata()), sorted(sizes))
+                    for n, value in zip(line.get_xdata(), line.get_ydata(), strict=True):
+                        plotted[k_values, n, alpha, metric] = value
             return figure
 
         with tempfile.TemporaryDirectory() as directory:
@@ -200,19 +234,48 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(list(root.glob('comparison*')), [])
             for k_values, name in zip(groups, ('1', '1_2_6'), strict=True):
                 group = root / f'k_{name}'
-                self.assertEqual(
-                    {file.name for file in group.iterdir() if file.is_file()},
-                    {'comparison_theta_1.png', 'comparison_theta_1.csv'},
-                )
-                self.assert_png(group / 'comparison_theta_1.png')
+                for stem in ('comparison', 'statistics', 'monotonicity', 'theory'):
+                    self.assert_png(group / f'{stem}_theta_1.png')
+                checks = self.read_csv(group / 'monotonicity_theta_1.csv')
+                self.assertEqual(len(checks), 8)
+                for c in checks:
+                    a, b = float(c['value_before']), float(c['value_after'])
+                    ok = b > a if c['axis'] == 'alpha' else b < a
+                    self.assertEqual(c['status'], 'pass' if ok else 'fail')
+                statistics = self.read_csv(group / 'statistics_theta_1.csv')
+                self.assertEqual([int(row['N']) for row in statistics], sorted(sizes))
+                details = self.read_csv(group / 'probabilities_theta_1.csv')
+                self.assertEqual(len(details), len(sizes) * len(alphas) * 3)
+                for stats in statistics:
+                    n = int(stats['N'])
+                    for alpha in alphas:
+                        self.assert_png(group / f'delta_theta_1_N_{n}_alpha_{alpha:g}.png')
+                        folder = group / f'alpha_{alpha:g}' / f'N_{n}'
+                        recs = [r for r in details if int(r['N']) == n and float(r['alpha']) == alpha]
+                        self.assertEqual([int(r['replay']) for r in recs], [1, 2, 3])
+                        self.assertEqual(recs, self.read_csv(next(folder.glob('replays_*.csv'))))
+                        deltas = []
+                        for record in recs:
+                            total = 0
+                            for area in ('left', 'middle', 'right'):
+                                p = float(record[f'p_reference_{area}'])
+                                q = int(record[f'{area}_count']) / n
+                                self.assertEqual(q, float(record[f'p_hat_{area}']))
+                                value = abs(q - p) / p
+                                self.assertAlmostEqual(value, float(record[f'contribution_{area}']))
+                                total += value
+                            self.assertAlmostEqual(float(record['delta']), total)
+                            deltas.append(total)
+                        self.assertAlmostEqual(float(stats[f'M_delta_alpha_{alpha:g}']),
+                                               np.mean(deltas))
+                        self.assertAlmostEqual(float(stats[f'sigma_delta_alpha_{alpha:g}']),
+                                               np.std(deltas))
                 rows = self.read_csv(group / 'comparison_theta_1.csv')
                 self.assertEqual(len(rows), len(sizes) * len(alphas))
-                self.assertEqual(list(rows[0]), ['N', 'alpha', 'D'])
-                csv_points = {
-                    (int(row['N']), float(row['alpha'])): float(row['D'])
-                    for row in rows
-                }
-                self.assertEqual(plotted[k_values], csv_points)
+                for row in rows:
+                    for metric in ('mean_delta', 'std_delta'):
+                        key = k_values, int(row['N']), float(row['alpha']), metric
+                        self.assertEqual(plotted[key], float(row[metric]))
 
     def test_main_exports_same_boundaries_and_discrepancy_in_csv_and_figures(self):
         case = make_case(massive_k=(1, 2, 6), alpha_values=(0, 0.5), replays=5)
@@ -271,19 +334,17 @@ class ReportTests(unittest.TestCase):
             self.assert_png(theory_dir / 'boundaries.png')
             summary = self.read_csv(group / 'comparison_theta_1.csv')
             self.assertEqual(len(summary), len(case.noise_results))
-            self.assertGreater(len({row['D'] for row in summary}), 1)
+            self.assertGreater(len({row['mean_delta'] for row in summary}), 1)
             for row, scenario in zip(summary, case.noise_results):
                 self.assertEqual(float(row['alpha']), scenario.alpha)
-                expected_errors = []
-                for shape, scale, boundaries in zip(
-                    scenario.shapes, scenario.scales, scenario.boundaries, strict=True,
-                ):
-                    reference_masses = integrate_intervals(reference.pdf, boundaries)
-                    fitted_masses = integrate_intervals(gamma(shape, scale=scale).pdf, boundaries)
-                    expected_errors.append(
-                        np.sum(np.abs(fitted_masses - reference_masses) / reference_masses),
-                    )
-                self.assertAlmostEqual(float(row['D']), np.mean(expected_errors))
+                expected_errors = [
+                    relative_error(fractions, integrate_intervals(reference.pdf, bounds))
+                    for fractions, bounds in zip(scenario.fractions, scenario.boundaries, strict=True)
+                ]
+                self.assertAlmostEqual(float(row['std_delta']), np.std(expected_errors))
+                self.assertEqual(int(row['fallback_count']),
+                                 np.count_nonzero(scenario.effective_alphas != scenario.alpha))
+                self.assertAlmostEqual(float(row['mean_delta']), np.mean(expected_errors))
                 output = group / f'alpha_{scenario.alpha:g}' / 'N_24'
                 suffix = '_k_1_2_6_theta_1_N_24'
                 for name in ('boundaries', 'sample_histogram', 'initial_histogram',
@@ -300,7 +361,7 @@ class ReportTests(unittest.TestCase):
                     self.assertEqual(int(replay['replay']), index + 1)
                     np.testing.assert_allclose(boundaries, scenario.boundaries[index])
                     self.assertAlmostEqual(float(replay['delta']), scenario.errors[index])
-                    self.assertAlmostEqual(float(replay['D']), expected_errors[index])
+                    self.assertAlmostEqual(float(replay['delta']), expected_errors[index])
             self.assertEqual(list(root.rglob('*method*')), [])
 
     def assert_vertical_lines(self, figure, boundaries):

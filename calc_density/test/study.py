@@ -40,6 +40,9 @@ def verify_case(case):
         expected = np.sum(np.abs(scenario.counts / case.N - probabilities) / probabilities, axis=1)
         np.testing.assert_allclose(scenario.probabilities, probabilities)
         np.testing.assert_allclose(scenario.errors, expected)
+        np.testing.assert_allclose(scenario.contributions.sum(axis=1), expected)
+        np.testing.assert_allclose(scenario.mean_error, expected.mean())
+        np.testing.assert_allclose(scenario.std_error, expected.std())
         if case.noise_mode == 'adversarial' and previous_errors is not None:
             np.testing.assert_array_equal(scenario.errors > previous_errors, scenario.accepted)
         previous_errors = scenario.errors
@@ -59,6 +62,7 @@ def run_study(results_root):
             rows = []
             for case in group_cases:
                 verify_case(case)
+                report.save_probabilities(case, append=bool(rows))
                 rows.extend(summarize(case))
             report.save_summary(group, theta, rows)
     return run.run_dir
