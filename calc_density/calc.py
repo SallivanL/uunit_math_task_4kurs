@@ -1,68 +1,55 @@
-"""Гамма-модель, границы областей и повторения эксперимента."""
+"""Гамма-смесь, границы по порядковым статистикам и расхождение долей."""
 
 from dataclasses import dataclass
 from numbers import Integral, Real
 
 import numpy as np
-from scipy.integrate import quad
 from scipy.optimize import brentq
-from scipy.special import gammainc, gammaincc, logsumexp
+from scipy.special import gammainc, gammaincc, gammaincinv, logsumexp
 from scipy.stats import gamma
 
 
+MINIMUM_LEVEL = 0.33
+MAXIMUM_LEVEL = 0.66
+# F_min = 1 − (1 − F)³, F_max = F³. Решаем оба условия относительно F(Γ).
+_BOUNDARY_LEVELS = (
+    -np.expm1(np.log1p(-MINIMUM_LEVEL) / 3),
+    np.cbrt(MAXIMUM_LEVEL),
+)
+
+
 @dataclass(frozen=True)
-class Partition:
+class TheoryResult:
+    shape: float
+    scale: float
     boundaries: tuple[float, float]
+    mixture_probabilities: np.ndarray
     probabilities: np.ndarray
-    cdf_levels: tuple[float, float]
-    clean_expected_error: float
-    x_max: float | None = None
-    x_min: float | None = None
-
-
-@dataclass(frozen=True)
-class AreaResult:
-    p: float
-    p_hat: float
-    observed: int
-    expected: float
-    difference: float
-    relative_deviation_percent: float
-    pooled_contribution: float
-
-
-@dataclass(frozen=True)
-class MethodResult:
-    counts: np.ndarray  # строки — повторения, столбцы — области слева направо
-    fractions: np.ndarray
-    areas: tuple[AreaResult, ...]
-    errors: np.ndarray
-    mean_error: float
-    std_error: float
-    pooled_error: float
-    mean_standard_error: float | None
-    expected_error: float
-    bias_squared: float
-    variance_coefficient: float
-    expected_pooled_error: float
+    error: float
 
 
 @dataclass(frozen=True)
 class NoiseResult:
     alpha: float
     samples: np.ndarray
-    methods: tuple[MethodResult, ...]
+    shapes: np.ndarray
+    scales: np.ndarray
+    boundaries: np.ndarray
+    counts: np.ndarray  # строки — повторения, столбцы — области слева направо
+    fractions: np.ndarray
+    probabilities: np.ndarray  # вероятности эталона в границах каждого повтора
+    errors: np.ndarray
+    mean_error: float
+    std_error: float
+    integral_errors: np.ndarray
+    effective_alphas: np.ndarray
     candidate_attempts: np.ndarray | None = None
     accepted: np.ndarray | None = None
 
-
-@dataclass(frozen=True)
-class Curves:
-    x: np.ndarray
-    density: np.ndarray
-    minimum_density: np.ndarray
-    maximum_density: np.ndarray
-    cdf: np.ndarray
+    @property
+    def mean_integral_error(self):
+        scale = max(1.0, self.integral_errors.max())
+        return float(scale * (self.integral_errors / scale).mean())
 
 
 @dataclass(frozen=True)
@@ -70,36 +57,26 @@ class Experiment:
     k_values: tuple[float, ...]
     theta: float
     N: int
-    N_ref: int
     quotas: tuple[int, ...]
-    koef: float
     seed: int
-    partitions: tuple[Partition, ...]
+    theory: TheoryResult
     clean_samples: np.ndarray
     component_indices: np.ndarray
     noise_results: tuple[NoiseResult, ...]
-    curves: Curves | None
-    noise_mode: str = 'gaussian'
+    noise_mode: str
 
 
 @dataclass(frozen=True)
 class SummaryRow:
     N: int
     alpha: float
-    method: int
+    theoretical_error: float
     mean_error: float
     std_error: float
-    pooled_error: float
-    clean_expected_error: float
-    mean_standard_error: float | None
-    expected_error: float
-    bias_squared: float
-    variance_coefficient: float
+    mean_integral_error: float
     seed: int
     replays: int
-    N_ref: int
-    expected_pooled_error: float
-    noise_mode: str = 'gaussian'
+    noise_mode: str
 
 
 def _real(value, name, minimum, *, inclusive=False):
@@ -147,7 +124,7 @@ def normalize_experiment_groups(massive_k, k_values):
 
 
 def calculate_mixed_sample_counts(k_values, N):
-    """Возвращает строго равные квоты; N должно делиться на число компонент."""
+    """Возвращает строго равные квоты. N должно делиться на число компонент."""
     if not k_values:
         raise ValueError('Нужна хотя бы одна компонента k')
     N = _integer(N, 'N', len(k_values))
@@ -155,6 +132,29 @@ def calculate_mixed_sample_counts(k_values, N):
     if remainder:
         raise ValueError(f'N={N} не делится на число компонент k={len(k_values)}')
     return [count] * len(k_values)
+
+
+def _gamma_boundaries(shapes, scales):
+    """Границы для гамма-распределений, оценённых по выборкам."""
+    return scales[..., None] * gammaincinv(shapes[..., None], _BOUNDARY_LEVELS)
+
+
+def _ordered_boundaries(boundaries):
+    left, right = np.moveaxis(boundaries, -1, 0)
+    return (0 < left) & (left < right) & np.isfinite(right)
+
+
+def _gamma_probabilities(shape, scale, boundaries):
+    left, right = np.moveaxis(np.asarray(boundaries), -1, 0) / scale
+    cdf_left = gammainc(shape, left)
+    sf_right = gammaincc(shape, right)
+    # Вычитание функций выживания точнее в правом хвосте.
+    middle = np.where(
+        cdf_left < 0.5,
+        gammainc(shape, right) - cdf_left,
+        gammaincc(shape, left) - sf_right,
+    )
+    return np.stack((cdf_left, middle, sf_right), axis=-1)
 
 
 class GammaModel:
@@ -169,176 +169,82 @@ class GammaModel:
         self.quotas = tuple(_integer(count, 'Квота', 1) for count in quotas)
         if len(self.quotas) != len(self.k_values) or sum(self.quotas) != self.N:
             raise ValueError('Квоты должны соответствовать компонентам и в сумме давать N')
-        self._counts = np.asarray(self.quotas)[:, None]
-        self._weights = self._counts / self.N
-        self._gamma = gamma(a=np.asarray(self.k_values)[:, None], scale=self.theta)
+        self._shapes = np.asarray(self.k_values)
+        self._weights = np.asarray(self.quotas) / self.N
 
     def cdf(self, x):
-        return np.sum(self._weights * self._gamma.cdf(x), axis=0)
+        x = np.maximum(0, np.atleast_1d(x)) / self.theta
+        return self._weights @ gammainc(self._shapes[:, None], x)
 
-    def _extreme_log_products(self, x):
-        """Логарифмы F_max и S_min. В верхнем хвосте используем sf."""
-        cdf = self._gamma.cdf(x)
-        sf = self._gamma.sf(x)
-        with np.errstate(divide='ignore'):
-            log_cdf = np.where(cdf < 0.5, np.log(cdf), np.log1p(-np.minimum(sf, 0.5)))
-            log_sf = np.where(cdf < 0.5, np.log1p(-np.minimum(cdf, 0.5)), np.log(sf))
-        return np.stack((
-            np.sum(self._counts * log_cdf, axis=0),
-            np.sum(self._counts * log_sf, axis=0),
-        ))
+    def sf(self, x):
+        x = np.maximum(0, np.atleast_1d(x)) / self.theta
+        return self._weights @ gammaincc(self._shapes[:, None], x)
 
-    def extreme_tail_masses(self, a, b):
-        """P(min ≤ a) и P(max ≥ b) для чистого распределения."""
-        log_max, log_min_survival = self._extreme_log_products([a, b])
-        return float(-np.expm1(log_min_survival[0])), float(-np.expm1(log_max[1]))
+    def logpdf(self, x):
+        component_logpdf = gamma.logpdf(np.atleast_1d(x), self._shapes[:, None], scale=self.theta)
+        return logsumexp(component_logpdf + np.log(self._weights[:, None]), axis=0)
 
-    def _quantile_root(self, function, upper):
-        # Решаем в единицах масштаба θ, поэтому точность не зависит от θ.
+    def _quantile(self, probability):
+        """Находит квантиль смеси между квантилями её компонент."""
+        # Решаем при θ=1, чтобы точность поиска не зависела от масштаба.
+        component_quantiles = gammaincinv(self._shapes, probability)
+        lower = float(component_quantiles.min())
+        upper = float(component_quantiles.max())
+        if lower == upper or not np.isfinite(upper):
+            return self.theta * upper
+
+        def residual(x):
+            return self._weights @ gammainc(self._shapes, x) - probability
+
+        # Корень может совпасть с краем интервала с точностью до округления.
+        if residual(lower) >= 0:
+            return self.theta * lower
+        if residual(upper) <= 0:
+            return self.theta * upper
         return self.theta * brentq(
-            lambda value: function(value * self.theta), 0.0, upper / self.theta,
-            xtol=np.finfo(float).tiny, rtol=1e-14, maxiter=1200,
+            residual, lower, upper, xtol=np.nextafter(0., 1.), rtol=1e-14, maxiter=1200,
         )
-
-    def quantile(self, probability):
-        component_quantiles = self._gamma.ppf(probability)
-        if len(self.k_values) == 1:
-            return float(component_quantiles[0, 0])
-        upper = float(np.max(component_quantiles))
-        # При практически совпадающих CDF всех компонентов возможна ошибка округления.
-        if self.cdf(upper)[0] <= probability:
-            return upper
-        return self._quantile_root(lambda x: self.cdf(x)[0] - probability, upper)
-
-    def _max_plot_upper(self, max_tail):
-        component_tail = -np.expm1(np.log1p(-max_tail) / self.N)
-        return float(np.max(self._gamma.isf(component_tail)))
-
-    def _minimum_quantile(self, probability):
-        component_tail = -np.expm1(np.log1p(-probability) / self.N)
-        if len(self.k_values) == 1:
-            return float(self._gamma.ppf(component_tail)[0, 0])
-        upper = float(np.max(self._gamma.ppf(component_tail)))
-        target = np.log1p(-probability)
-        objective = lambda x: target - self._extreme_log_products(x)[1, 0]
-        if objective(upper) <= 0:
-            return upper
-        return self._quantile_root(objective, upper)
-
-    def extreme_boundaries(self, koef, *, method=1):
-        koef = _real(koef, 'koef', 0)
-        if koef >= 1:
-            raise ValueError('koef должно быть меньше 1')
-        context = f'Метод {method}, k={self.k_values}, θ={self.theta:g}, N={self.N}, koef={koef:g}'
-        try:
-            a = self._minimum_quantile(koef)
-            if len(self.k_values) == 1:
-                p = -np.expm1(np.log1p(-koef) / self.N)
-                b = float(self._gamma.isf(p)[0, 0])
-            else:
-                upper = self._max_plot_upper(koef)
-                target = np.log1p(-koef)
-                objective = lambda x: self._extreme_log_products(x)[0, 0] - target
-                b = upper if objective(upper) <= 0 else self._quantile_root(objective, upper)
-        except (ValueError, RuntimeError) as error:
-            raise ValueError(f'{context}. Ошибка расчёта границ экстремумов.') from error
-        if not 0 < a < b < np.inf:
-            raise ValueError(f'{context}. Нужны конечные границы 0 < min < max, '
-                             f'получено min={a:g}, max={b:g}.')
-        return a, b
 
     def component_probabilities(self, boundaries):
-        """Вероятности областей чистого распределения по компонентам."""
-        a, b = boundaries
-        if not 0 < a < b < np.inf:
-            raise ValueError('Границы должны быть конечными и удовлетворять 0 < a < b')
-        cdf = self._gamma.cdf([a, b])
-        sf = self._gamma.sf([a, b])
-        # Разность функций выживания точнее, когда обе CDF близки к единице.
-        middle = np.where(cdf[:, 0] < 0.5, cdf[:, 1] - cdf[:, 0], sf[:, 0] - sf[:, 1])
-        return np.column_stack((cdf[:, 0], middle, sf[:, 1]))
+        """Вероятности трёх областей по каждой компоненте чистой смеси."""
+        boundaries = np.asarray(boundaries)
+        if boundaries.shape != (2,) or not _ordered_boundaries(boundaries):
+            raise ValueError('Границы должны удовлетворять 0 < Γ₁ < Γ₂ < ∞')
+        return _gamma_probabilities(self._shapes, self.theta, boundaries)
 
-    def partition(self, boundaries, *, x_min=None, x_max=None):
-        """Вероятности и E[D] при α=0 с учётом фиксированных квот."""
-        by_component = self.component_probabilities(boundaries)
-        probabilities = np.sum(self._weights * by_component, axis=0)
-        if np.any(probabilities <= 0) or not np.isclose(
-            probabilities.sum(), 1.0, rtol=0, atol=1e-12
-        ):
-            raise ValueError('Вероятности областей должны быть положительными и давать сумму 1')
-        _, variance = self.error_terms(probabilities, by_component)
-        expected_error = variance / self.N
-        levels = tuple(float(value) for value in self.cdf(boundaries))
-        return Partition(boundaries, probabilities, levels, expected_error, x_max=x_max, x_min=x_min)
+    def theory(self):
+        """Границы по чистой смеси и DΣ относительно эталонной гаммы."""
+        # Var(X) = θ² * (E[k] + Var(k)). Считаем Var(k) / E[k],
+        # чтобы подобрать масштаб без промежуточного возведения θ в квадрат.
+        with np.errstate(over='ignore', divide='ignore', invalid='ignore'):
+            mean_shape = self._weights @ self._shapes
+            dispersion = mean_shape * (self._weights @ np.square(self._shapes / mean_shape - 1))
+            shape = mean_shape / (1 + dispersion)
+            scale = self.theta * (1 + dispersion)
+            boundaries = tuple(self._quantile(level) for level in _BOUNDARY_LEVELS)
 
-    def noisy_component_probabilities(self, boundaries, alpha):
-        """Интегрирует Gamma CDF по стандартному нормальному шуму.
+        if not _ordered_boundaries(boundaries):
+            raise ValueError(f'Чистая смесь k={self.k_values}, θ={self.theta:g}: '
+                             'границы смеси должны удовлетворять 0 < Γ₁ < Γ₂ < ∞')
 
-        При положительных a и b обрезка в нуле оставляет все значения ≤ 0
-        в левой области, поэтому вероятности областей можно считать по X + αZ.
-        """
-        if alpha == 0:
-            return self.component_probabilities(boundaries)
-        return np.array([
-            _integrate_noisy_areas(k, self.theta, boundaries, alpha) for k in self.k_values
-        ])
-
-    def error_terms(self, p, by_component):
-        """Смещение A и коэффициент дисперсии B для E[D] = A + B/N."""
-        q = np.sum(self._weights * by_component, axis=0)
-        bias_squared = float(relative_error(q, p))
-        # Складываем две другие области, чтобы сохранить малый хвост при q_ij ≈ 1.
-        complement = by_component[:, [1, 0, 0]] + by_component[:, [2, 2, 1]]
-        scaled_variance = (by_component * complement / p) / p
-        return bias_squared, float(np.sum(self._weights * scaled_variance))
-
-    def partitions(self, koef, *, first_boundaries=None):
-        x_min, x_max = self.extreme_boundaries(koef, method=3)
-        width = (x_max - x_min) / 3
-        if first_boundaries is None:
-            first_boundaries = (x_min, x_max)
-        return (
-            self.partition(first_boundaries),
-            self.partition((self.quantile(1 / 3), self.quantile(2 / 3))),
-            self.partition((x_min + width, x_min + 2 * width), x_min=x_min, x_max=x_max),
+        # Интегралы плотностей на трёх интервалах считаем через их функции распределения.
+        probabilities = _gamma_probabilities(shape, scale, boundaries)
+        mixture_probabilities = self._weights @ self.component_probabilities(boundaries)
+        with np.errstate(over='ignore', divide='ignore', invalid='ignore'):
+            discrepancy = float(relative_error(mixture_probabilities, probabilities))
+        if not np.all(probabilities > 0) or not np.isfinite(discrepancy):
+            raise ValueError(f'Чистая смесь k={self.k_values}, θ={self.theta:g}: '
+                             'для DΣ нужны положительные вероятности эталона и конечное расхождение')
+        return TheoryResult(
+            shape=float(shape),
+            scale=float(scale),
+            boundaries=(float(boundaries[0]), float(boundaries[1])),
+            mixture_probabilities=mixture_probabilities,
+            probabilities=probabilities,
+            error=discrepancy,
         )
 
-    def curves(self, partitions, points=5000, *, extreme_model=None):
-        """Кривые CDF текущего N и плотности экстремумов опорного N_ref."""
-        points = _integer(points, 'Число точек графика', 30)
-        ref = self if extreme_model is None else extreme_model
-        if ref.k_values != self.k_values or ref.theta != self.theta:
-            raise ValueError('Опорная модель должна иметь те же k и θ')
-        landmarks = [boundary for part in partitions for boundary in part.boundaries]
-        landmarks.extend(x for part in partitions for x in (part.x_min, part.x_max) if x is not None)
-        plot_model = ref if ref.N >= self.N else self
-        upper = max(plot_model._max_plot_upper(0.0001), *landmarks)
-        minimum_focus = ref._minimum_quantile(0.995)
-        low = np.geomspace(minimum_focus * 1e-6, minimum_focus, points // 3)
-        rest = np.linspace(minimum_focus, upper, points - len(low) + 1)[1:]
-        x = np.unique(np.r_[low, rest, landmarks])
-        density = np.exp(logsumexp(self._gamma.logpdf(x) + np.log(self._weights), axis=0))
-        cdf = ref._gamma.cdf(x)
-        sf = ref._gamma.sf(x)
-        log_cdf = np.where(cdf < 0.5, ref._gamma.logcdf(x), np.log1p(-np.minimum(sf, 0.5)))
-        log_sf = ref._gamma.logsf(x)
-        extreme_log_pdf = ref._gamma.logpdf(x)
-
-        def extreme_density(log_factors):
-            contributions = []
-            for index, count in enumerate(ref.quotas):
-                other = np.arange(len(ref.quotas)) != index
-                combined = np.sum(ref._counts[other] * log_factors[other], axis=0)
-                if count > 1:
-                    combined += (count - 1) * log_factors[index]
-                contributions.append(np.log(count) + extreme_log_pdf[index] + combined)
-            return np.exp(logsumexp(contributions, axis=0))
-
-        return Curves(x, density, extreme_density(log_sf), extreme_density(log_cdf), self.cdf(x))
-
     def draw(self, replays, rng):
-        # Прямой набор n_i независимых Gamma-точек эквивалентен выбору n_i
-        # случайных индексов без возвращения из N независимых точек компоненты.
         samples = np.concatenate([
             rng.gamma(k, self.theta, size=(replays, count))
             for k, count in zip(self.k_values, self.quotas)
@@ -348,34 +254,9 @@ class GammaModel:
         return np.take_along_axis(samples, order, axis=1), np.take_along_axis(labels, order, axis=1)
 
 
-def _integrate_noisy_areas(k, theta, boundaries, alpha):
-    a, b = boundaries
-    normalizer = 1 / np.sqrt(2 * np.pi)
-
-    def integrand(z, area):
-        left = max(0.0, (a - alpha * z) / theta)
-        right = max(0.0, (b - alpha * z) / theta)
-        if area == 0:
-            probability = gammainc(k, left)
-        elif area == 2:
-            probability = gammaincc(k, right)
-        elif gammainc(k, left) < 0.5:
-            probability = gammainc(k, right) - gammainc(k, left)
-        else:
-            probability = gammaincc(k, left) - gammaincc(k, right)
-        return probability * normalizer * np.exp(-0.5 * z * z)
-
-    # Разбиение в точках излома CDF и в центральной части нормальной плотности.
-    breakpoints = sorted({-8.0, 0.0, 8.0} | {x / alpha for x in boundaries if x < 12 * alpha})
-    intervals = [-np.inf, *breakpoints, np.inf]
-    probabilities = [
-        sum(quad(integrand, lo, hi, args=(area,), epsabs=1e-13, epsrel=1e-10)[0]
-            for lo, hi in zip(intervals, intervals[1:]))
-        for area in range(3)
-    ]
-    if not np.isclose(sum(probabilities), 1.0, rtol=0, atol=1e-10):
-        raise ValueError('Вероятности областей с шумом должны давать сумму 1')
-    return probabilities
+def _add_noise(samples, standard_noise, alpha):
+    with np.errstate(over='ignore', invalid='ignore'):
+        return np.maximum(0.0, samples + alpha * standard_noise)
 
 
 def apply_noise(samples, standard_noise, alpha):
@@ -383,247 +264,204 @@ def apply_noise(samples, standard_noise, alpha):
     alpha = _real(alpha, 'α', 0, inclusive=True)
     if alpha == 0:
         return samples
-    with np.errstate(over='ignore', invalid='ignore'):
-        noisy = np.maximum(0.0, samples + alpha * standard_noise)
+    noisy = _add_noise(samples, standard_noise, alpha)
     if not np.all(np.isfinite(noisy)):
         raise ValueError('Зашумлённая выборка содержит неконечные значения')
     return noisy
 
 
-def select_worsening_noise(clean, partitions, alphas, rng, *, max_attempts=64,
-                           first_standard_noise=None):
-    """Отбор кандидатов по фактической D без изменения её формулы.
+def _count_areas(samples, boundaries):
+    left, right = np.moveaxis(boundaries, -1, 0)
+    n_left = np.count_nonzero(samples <= left[..., None], axis=1)
+    n_right = np.count_nonzero(samples >= right[..., None], axis=1)
+    return np.column_stack((n_left, samples.shape[1] - n_left - n_right, n_right))
 
-    Для каждого повтора и всех трёх методов одновременно допускается только
-    D_new >= D_previous. Хотя бы у одного метода D должна вырасти. Если за
-    max_attempts нет подходящего кандидата, оставляем прежнюю выборку.
-    Кандидаты Y=max(0,X+alpha*Z) строятся от исходного X. После отбора
-    Z уже НЕ имеет закон независимого N(0,1); это adversarial-режим.
-    """
+
+def classify_samples(samples, boundaries):
+    """Для каждого повторения возвращает счётчики [x≤Γ₁, Γ₁<x<Γ₂, x≥Γ₂]."""
+    samples = np.asarray(samples)
+    boundaries = np.asarray(boundaries)
+    if samples.ndim != 2 or boundaries.shape not in ((2,), (len(samples), 2)):
+        raise ValueError('Нужна матрица наблюдений и одна пара границ или пара на каждый повтор')
+    if not np.all(_ordered_boundaries(boundaries)) or not np.all(np.isfinite(samples)):
+        raise ValueError('Для классификации нужны границы 0 < Γ₁ < Γ₂ < ∞ и конечные наблюдения')
+    return _count_areas(samples, boundaries)
+
+
+def relative_error(observed_fractions, probabilities):
+    """Сумма абсолютных относительных отклонений Σ |p̂ᵢ − pᵢ| / pᵢ."""
+    p = np.asarray(probabilities)
+    return np.sum(np.abs(observed_fractions - p) / p, axis=-1)
+
+
+@dataclass(frozen=True)
+class _ReplayEvaluation:
+    shapes: np.ndarray
+    scales: np.ndarray
+    boundaries: np.ndarray
+    counts: np.ndarray
+    fractions: np.ndarray
+    probabilities: np.ndarray
+    errors: np.ndarray
+    integral_errors: np.ndarray
+
+
+def _evaluate_replays(samples, theory):
+    # Нормировка перед оценкой моментов позволяет работать с малым и большим θ.
+    # Неопределённые подгонки получают NaN и отсеиваются при отборе шума.
+    # Одинаковый порядок суммирования нужен для чистых выборок и кандидатов.
+    samples = np.ascontiguousarray(samples)
+    with np.errstate(over='ignore', divide='ignore', invalid='ignore'):
+        magnitude = samples.max(axis=1)
+        normalized = samples / magnitude[:, None]
+        mean = normalized.mean(axis=1)
+        variance = normalized.var(axis=1)
+        shapes = mean**2 / variance
+        scales = magnitude * (variance / mean)
+        boundaries = _gamma_boundaries(shapes, scales)
+        probabilities = _gamma_probabilities(theory.shape, theory.scale, boundaries)
+        counts = _count_areas(samples, boundaries)
+        fractions = counts / samples.shape[1]
+        errors = relative_error(fractions, probabilities)
+        fitted_probabilities = _gamma_probabilities(shapes, scales, boundaries)
+        integral_errors = relative_error(fitted_probabilities, probabilities)
+
+    valid = (
+        (variance > 0) & _ordered_boundaries(boundaries)
+        & np.all(probabilities > 0, axis=1) & np.isfinite(errors)
+        & np.isfinite(integral_errors)
+    )
+    return _ReplayEvaluation(
+        shapes, scales, boundaries, counts, fractions, probabilities,
+        np.where(valid, errors, np.nan), np.where(valid, integral_errors, np.nan),
+    )
+
+
+def _scenario(samples, alpha, theory, effective_alphas, *, context, attempts=None, accepted=None):
+    evaluated = _evaluate_replays(samples, theory)
+    undefined = np.flatnonzero(~np.isfinite(evaluated.errors))
+    if undefined.size:
+        raise ValueError(
+            f'{context}, α={alpha:g}, повтор {undefined[0] + 1}: '
+            'для оценки гаммы нужны конечная выборка с положительной дисперсией, '
+            'упорядоченные границы и конечное расхождение'
+        )
+
+    error_scale = max(1.0, evaluated.errors.max())
+    scaled_errors = evaluated.errors / error_scale
+    return NoiseResult(
+        alpha=alpha,
+        samples=samples,
+        shapes=evaluated.shapes,
+        scales=evaluated.scales,
+        boundaries=evaluated.boundaries,
+        counts=evaluated.counts,
+        fractions=evaluated.fractions,
+        probabilities=evaluated.probabilities,
+        errors=evaluated.errors,
+        mean_error=float(error_scale * scaled_errors.mean()),
+        std_error=float(error_scale * scaled_errors.std()),
+        integral_errors=evaluated.integral_errors,
+        effective_alphas=effective_alphas,
+        candidate_attempts=attempts,
+        accepted=accepted,
+    )
+
+
+def select_worsening_noise(clean, theory, alphas, rng, *, max_attempts=64,
+                           first_standard_noise=None, context='Эксперимент'):
+    """Отбирает кандидатов со строгим ростом Δ и сохраняет последний принятый."""
     max_attempts = _integer(max_attempts, 'max_attempts', 1)
     replays, N = clean.shape
     if first_standard_noise is not None and first_standard_noise.shape != clean.shape:
         raise ValueError('first_standard_noise должен иметь форму clean')
+
+    effective_alphas = np.zeros(replays)
     current = clean.copy()
-
-    def errors(values):
-        return np.column_stack([
-            relative_error(classify_samples(values, part.boundaries) / N,
-                           part.probabilities)
-            for part in partitions
-        ])
-
-    current_D = errors(current)
+    current_errors = _scenario(clean, 0.0, theory, effective_alphas, context=context).errors.copy()
     scenarios = {}
     for alpha in sorted(alphas):
         attempts = np.zeros(replays, dtype=int)
         accepted = np.zeros(replays, dtype=bool)
         if alpha > 0:
-            for _ in range(max_attempts):
+            for attempt in range(max_attempts):
                 pending = np.flatnonzero(~accepted)
-                if not len(pending):
+                if not pending.size:
                     break
                 attempts[pending] += 1
-                proposal_Z = (first_standard_noise[pending]
-                              if _ == 0 and first_standard_noise is not None
-                              else rng.standard_normal((len(pending), N)))
-                proposed = apply_noise(clean[pending], proposal_Z, alpha)
-                proposed_D = errors(proposed)
-                # Не допускаем улучшения ни одного из трёх методов.
-                valid = (np.all(proposed_D >= current_D[pending], axis=1)
-                         & np.any(proposed_D > current_D[pending], axis=1))
-                selected = pending[valid]
-                if len(selected):
-                    current[selected] = proposed[valid]
-                    current_D[selected] = proposed_D[valid]
-                    accepted[selected] = True
-        scenarios[alpha] = (current.copy(), attempts, accepted)
+                standard_noise = (
+                    first_standard_noise[pending]
+                    if attempt == 0 and first_standard_noise is not None
+                    else rng.standard_normal((len(pending), N))
+                )
+                proposals = _add_noise(clean[pending], standard_noise, alpha)
+                proposal_errors = _evaluate_replays(proposals, theory).errors
+                changed = np.any(proposals != current[pending], axis=1)
+                improved = changed & (proposal_errors > current_errors[pending])
+                selected = pending[improved]
+                current[selected] = proposals[improved]
+                current_errors[selected] = proposal_errors[improved]
+                effective_alphas[selected] = alpha
+                accepted[selected] = True
+        scenarios[alpha] = _scenario(
+            current.copy(), alpha, theory, effective_alphas.copy(),
+            context=context, attempts=attempts, accepted=accepted,
+        )
     return scenarios
 
 
-def classify_samples(samples, boundaries):
-    """Для каждого повторения возвращает счётчики [x≤a, a<x<b, x≥b]."""
-    a, b = boundaries
-    if not a < b or not np.all(np.isfinite(samples)):
-        raise ValueError('Для классификации нужны упорядоченные границы и конечные наблюдения')
-    left = np.count_nonzero(samples <= a, axis=1)
-    right = np.count_nonzero(samples >= b, axis=1)
-    return np.column_stack((left, samples.shape[1] - left - right, right))
-
-
-def _error_contributions(observed_fractions, probabilities):
-    return np.square((probabilities - observed_fractions) / probabilities)
-
-
-def relative_error(observed_fractions, probabilities):
-    """D = Σ ((p − p̂) / p)²."""
-    return np.sum(_error_contributions(observed_fractions, probabilities), axis=-1)
-
-
-def evaluate_method(samples, partition, error_terms):
-    """Фактическая D и её ожидания для одного повтора и всех повторов вместе."""
-    counts = classify_samples(samples, partition.boundaries)
-    fractions = counts / samples.shape[1]
-    errors = relative_error(fractions, partition.probabilities)
-    pooled_counts = counts.sum(axis=0)
-    pooled_fractions = pooled_counts / samples.size
-    contributions = _error_contributions(pooled_fractions, partition.probabilities)
-    areas = []
-    for p, observed, p_hat, contribution in zip(
-        partition.probabilities, pooled_counts, pooled_fractions, contributions,
-    ):
-        expected = p * samples.size
-        relative = (p_hat - p) / p
-        areas.append(AreaResult(float(p), float(p_hat), int(observed), float(expected),
-                                float(observed - expected), float(100 * relative),
-                                float(contribution)))
-    pooled = sum(area.pooled_contribution for area in areas)
-    std = float(errors.std())
-    standard_error = std / np.sqrt(len(errors) - 1) if len(errors) > 1 else None
-    bias_squared, variance_coefficient = error_terms
-    return MethodResult(
-        counts, fractions, tuple(areas), errors, float(errors.mean()), std, pooled,
-        standard_error, bias_squared + variance_coefficient / samples.shape[1],
-        bias_squared, variance_coefficient, bias_squared + variance_coefficient / samples.size,
-    )
-
-
 def run_experiments(
-    *, k_values, massive_k, theta_values, N_values, alpha_values, koef, replays, seed,
-    with_curves=True, N_ref=None, noise_mode='adversarial', max_noise_attempts=64,
+    *, k_values, massive_k, theta_values, N_values, alpha_values, replays, seed,
+    noise_mode='adversarial', max_noise_attempts=64,
 ):
-    """Проводит серию; в adversarial отбирает шум по фактической D.
-
-    Метод 1 фиксирует N_ref на всю серию, методы 2 и 3 используют текущее N.
-    Теория чистой модели общая для всех replays и alpha одного (k, theta, N).
-    """
+    """Подбирает гамму и вычисляет границы отдельно для каждого повтора."""
     if noise_mode not in ('gaussian', 'adversarial'):
         raise ValueError("noise_mode должен быть 'gaussian' или 'adversarial'")
     max_noise_attempts = _integer(max_noise_attempts, 'max_noise_attempts', 1)
     groups = normalize_experiment_groups(massive_k, k_values)
     thetas = _unique((_real(value, 'θ', 0) for value in theta_values), 'Значения θ')
-    sizes = _unique((_integer(value, 'N', 1) for value in N_values), 'Значения N')
-    N_ref = min(sizes) if N_ref is None else _integer(N_ref, 'N_ref', 1)
+    sizes = _unique((_integer(value, 'N', 2) for value in N_values), 'Значения N')
     alphas = _unique((_real(alpha, 'α', 0, inclusive=True) for alpha in alpha_values), 'Значения α')
     replays = _integer(replays, 'Число повторений', 1)
     for group in groups:
-        for size in (N_ref, *sizes):
+        for size in sizes:
             calculate_mixed_sample_counts(group, size)
     seed = _integer(seed, 'Seed', 0) if seed is not None else int(np.random.SeedSequence().entropy)
     rng = np.random.default_rng(seed)
-    # Отдельный поток отбора: количество отклонённых кандидатов не влияет
-    # на чистые выборки следующих N. Основной RNG повторяет старый режим.
+    # Число отклонённых кандидатов не влияет на чистые выборки следующих N.
     selection_rng = np.random.default_rng(np.random.SeedSequence([seed, 20261122]))
 
     for group in groups:
         for theta in thetas:
-            reference = GammaModel(group, theta, N_ref)
-            first_boundaries = reference.extreme_boundaries(koef)
             for N in sizes:
                 model = GammaModel(group, theta, N)
-                partitions = model.partitions(koef, first_boundaries=first_boundaries)
-                curves = (model.curves(partitions, extreme_model=reference)
-                          if with_curves else None)
-                # Формула E[D] для независимого нормального шума НЕ применима
-                # к отобранному по D adversarial-шуму. Вместо ложного ожидания — nan.
-                if noise_mode == 'gaussian':
-                    terms = {
-                        alpha: tuple(model.error_terms(
-                            part.probabilities,
-                            model.noisy_component_probabilities(part.boundaries, alpha),
-                        ) for part in partitions)
-                        for alpha in alphas
-                    }
-                else:
-                    terms = {alpha: ((np.nan, np.nan),) * len(partitions)
-                             for alpha in alphas}
-
+                theory = model.theory()
+                context = f'k={group}, θ={theta:g}, N={N}'
                 clean, components = model.draw(replays, rng)
                 standard_noise = rng.standard_normal(clean.shape)
-                results = []
                 if noise_mode == 'gaussian':
-                    samples_by_alpha = {
-                        alpha: (apply_noise(clean, standard_noise, alpha), None, None)
+                    scenarios = {
+                        alpha: _scenario(_add_noise(clean, standard_noise, alpha), alpha, theory,
+                                         np.full(replays, alpha), context=context)
                         for alpha in alphas
                     }
                 else:
-                    samples_by_alpha = select_worsening_noise(
-                        clean, partitions, alphas, selection_rng,
-                        max_attempts=max_noise_attempts,
-                        first_standard_noise=standard_noise,
+                    scenarios = select_worsening_noise(
+                        clean, theory, alphas, selection_rng, max_attempts=max_noise_attempts,
+                        first_standard_noise=standard_noise, context=context,
                     )
-                for alpha in alphas:
-                    samples, attempts, accepted = samples_by_alpha[alpha]
-                    methods = tuple(evaluate_method(samples, part, method_terms)
-                                    for part, method_terms in zip(partitions, terms[alpha]))
-                    results.append(NoiseResult(alpha, samples, methods, attempts, accepted))
-                yield Experiment(group, theta, N, N_ref, model.quotas, float(koef), seed,
-                                 partitions, clean, components, tuple(results), curves,
-                                 noise_mode)
+                yield Experiment(
+                    group, theta, N, model.quotas, seed, theory, clean, components,
+                    tuple(scenarios[alpha] for alpha in alphas), noise_mode,
+                )
 
 
 def summarize(experiment):
     return [
-        SummaryRow(experiment.N, scenario.alpha, index, method.mean_error, method.std_error,
-                   method.pooled_error, part.clean_expected_error, method.mean_standard_error,
-                   method.expected_error, method.bias_squared, method.variance_coefficient,
-                   experiment.seed, len(experiment.clean_samples),
-                   experiment.N_ref if index == 1 else experiment.N,
-                   method.expected_pooled_error, experiment.noise_mode)
+        SummaryRow(
+            experiment.N, scenario.alpha, experiment.theory.error, scenario.mean_error,
+            scenario.std_error, scenario.mean_integral_error, experiment.seed,
+            len(experiment.clean_samples), experiment.noise_mode,
+        )
         for scenario in experiment.noise_results
-        for index, (method, part) in enumerate(zip(scenario.methods, experiment.partitions), 1)
     ]
-
-
-@dataclass(frozen=True)
-class MonotonicityCheck:
-    """Соседние значения D, проверяемые без исправления наблюдений."""
-    metric: str
-    method: int
-    axis: str
-    fixed_value: float
-    from_x: float
-    to_x: float
-    from_D: float
-    to_D: float
-    passed: bool
-    allowed: bool = False
-
-    @property
-    def violated(self):
-        return not self.passed and not self.allowed
-
-
-def check_monotonicity(rows, metrics=('mean_error',)):
-    """Проверяет строгое снижение по N и строгий рост по α."""
-    checks = []
-    rows = tuple(rows)
-    for metric in metrics:
-        if metric not in ('mean_error', 'pooled_error', 'expected_error',
-                          'expected_pooled_error'):
-            raise ValueError(f'Неизвестный показатель D: {metric}')
-        actual = metric in ('mean_error', 'pooled_error')
-        for method in sorted({r.method for r in rows}):
-            selected = [r for r in rows if r.method == method]
-            for axis, fixed_axis in (('N', 'alpha'), ('alpha', 'N')):
-                for fixed in sorted({getattr(r, fixed_axis) for r in selected}):
-                    series = sorted((r for r in selected
-                                     if getattr(r, fixed_axis) == fixed),
-                                    key=lambda r: getattr(r, axis))
-                    for first, second in zip(series, series[1:]):
-                        y0, y1 = float(getattr(first, metric)), float(getattr(second, metric))
-                        finite = np.isfinite(y0) and np.isfinite(y1)
-                        if not finite and not actual:
-                            continue
-                        passed = bool(finite and (y1 < y0 if axis == 'N' else y1 > y0))
-                        allowed = bool(
-                            finite and metric == 'mean_error' and method == 3
-                            and first.noise_mode == second.noise_mode == 'adversarial'
-                            and axis == 'N' and fixed == 2 and y1 > y0
-                        )
-                        checks.append(MonotonicityCheck(
-                            metric, method, axis, float(fixed),
-                            float(getattr(first, axis)), float(getattr(second, axis)),
-                            y0, y1, passed, allowed,
-                        ))
-    return tuple(checks)
