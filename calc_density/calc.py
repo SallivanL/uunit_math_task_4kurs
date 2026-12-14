@@ -11,6 +11,8 @@ from scipy.special import gammainc, gammaincc, gammaincinv, logsumexp
 from scipy.stats import gamma
 
 
+DELTA_REFERENCE = 0.33  # Только для расчёта Δ после отбора выборки.
+SUMMARY_REFERENCES = ('gamma', str(DELTA_REFERENCE))
 MINIMUM_LEVEL = 0.33
 MAXIMUM_LEVEL = 0.66
 # F_min = 1 − (1 − F)³, F_max = F³. Решаем оба условия относительно F(Γ).
@@ -44,6 +46,8 @@ class NoiseResult:
     counts: np.ndarray  # строки — повторения, столбцы — области слева направо
     fractions: np.ndarray
     probabilities: np.ndarray  # вероятности эталона в границах каждого повтора
+    gamma_errors: np.ndarray  # расхождения с эталонной гаммой для основной сводки
+    delta_reference: np.ndarray  # ориентиры для отчётного Δ
     errors: np.ndarray
     mean_error: float
     std_error: float
@@ -78,6 +82,11 @@ class SummaryRow:
     replays: int
     noise_mode: str
     fallback_count: int = 0
+    reference: str = 'gamma'
+
+    @property
+    def reference_label(self):
+        return 'Эталонная гамма' if self.reference == 'gamma' else 'Ориентир ' + self.reference.replace('.', ',')
 
 
 def _real(value, name, minimum, *, inclusive=False):
@@ -341,7 +350,7 @@ def _evaluate_replays(samples, theory):
     )
 
 
-def _scenario(samples, alpha, theory, effective_alphas, *, context, attempts=None, accepted=None):
+def _checked_evaluation(samples, alpha, theory, context):
     evaluated = _evaluate_replays(samples, theory)
     undefined = np.flatnonzero(~np.isfinite(evaluated.errors))
     if undefined.size:
@@ -353,11 +362,18 @@ def _scenario(samples, alpha, theory, effective_alphas, *, context, attempts=Non
         elif not _ordered_boundaries(evaluated.boundaries[j]):
             reason = 'некорректные границы гамма-распределения'
         else:
-            reason = f'недопустимые вероятности эталона или Δ, p={evaluated.probabilities[j]}'
+            reason = f'недопустимые вероятности эталона или критерий отбора, p={evaluated.probabilities[j]}'
         raise ValueError(f'{context}, α={alpha:g}, повтор {j + 1}: {reason}')
 
-    error_scale = max(1.0, evaluated.errors.max())
-    scaled_errors = evaluated.errors / error_scale
+    return evaluated
+
+
+def _scenario(samples, alpha, theory, effective_alphas, *, context, attempts=None, accepted=None):
+    evaluated = _checked_evaluation(samples, alpha, theory, context)
+    # Отчётное Δ не участвует в выборе кандидатов шума.
+    reference = np.broadcast_to(DELTA_REFERENCE, evaluated.fractions.shape)
+    contributions = relative_contributions(evaluated.fractions, reference)
+    errors = contributions.sum(axis=1)
     return NoiseResult(
         alpha=alpha,
         samples=samples,
@@ -367,10 +383,12 @@ def _scenario(samples, alpha, theory, effective_alphas, *, context, attempts=Non
         counts=evaluated.counts,
         fractions=evaluated.fractions,
         probabilities=evaluated.probabilities,
-        errors=evaluated.errors,
-        mean_error=float(error_scale * scaled_errors.mean()),
-        std_error=float(error_scale * scaled_errors.std()),
-        contributions=evaluated.contributions,
+        gamma_errors=evaluated.errors,
+        delta_reference=reference,
+        errors=errors,
+        mean_error=float(errors.mean()),
+        std_error=float(errors.std()),
+        contributions=contributions,
         effective_alphas=effective_alphas,
         candidate_attempts=attempts,
         accepted=accepted,
@@ -379,7 +397,7 @@ def _scenario(samples, alpha, theory, effective_alphas, *, context, attempts=Non
 
 def select_worsening_noise(clean, theory, alphas, rng, *, max_attempts=64,
                            first_standard_noise=None, context='Эксперимент'):
-    """Отбирает кандидатов со строгим ростом Δ и сохраняет последний принятый."""
+    """Отбирает кандидатов со строгим ростом расхождения с эталонной гаммой и сохраняет последний принятый."""
     max_attempts = _integer(max_attempts, 'max_attempts', 1)
     replays, N = clean.shape
     if first_standard_noise is not None and first_standard_noise.shape != clean.shape:
@@ -387,7 +405,7 @@ def select_worsening_noise(clean, theory, alphas, rng, *, max_attempts=64,
 
     effective_alphas = np.zeros(replays)
     current = clean.copy()
-    current_errors = _scenario(clean, 0.0, theory, effective_alphas, context=context).errors.copy()
+    current_errors = _checked_evaluation(clean, 0.0, theory, context).errors.copy()
     scenarios = {}
     for alpha in sorted(alphas):
         attempts = np.zeros(replays, dtype=int)
@@ -465,15 +483,25 @@ def run_experiments(
                 )
 
 
-def summarize(experiment):
-    return [
-        SummaryRow(
-            experiment.N, scenario.alpha, experiment.theory.error, scenario.mean_error,
-            scenario.std_error, experiment.seed, len(experiment.clean_samples), experiment.noise_mode,
-            int(np.count_nonzero(scenario.effective_alphas != scenario.alpha)),
-        )
-        for scenario in experiment.noise_results
-    ]
+def summarize(experiment, *, reference='gamma'):
+    """По одним и тем же повторам считаем отдельные сводки для двух ориентиров."""
+    if reference not in SUMMARY_REFERENCES:
+        raise ValueError(f'Неизвестный ориентир: {reference}')
+    rows = []
+    for scenario in experiment.noise_results:
+        if reference == 'gamma':
+            # Масштабирование защищает дисперсию от переполнения при малых qᵢ.
+            scale = max(1.0, scenario.gamma_errors.max())
+            scaled = scenario.gamma_errors / scale
+            mean, std = float(scale * scaled.mean()), float(scale * scaled.std())
+        else:
+            mean, std = scenario.mean_error, scenario.std_error
+        rows.append(SummaryRow(
+            experiment.N, scenario.alpha, experiment.theory.error, mean, std,
+            experiment.seed, len(experiment.clean_samples), experiment.noise_mode,
+            int(np.count_nonzero(scenario.effective_alphas != scenario.alpha)), reference,
+        ))
+    return rows
 
 
 @dataclass(frozen=True)

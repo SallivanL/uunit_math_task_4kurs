@@ -12,7 +12,7 @@ from calc import GammaModel, MAXIMUM_LEVEL, MINIMUM_LEVEL
 
 
 COLORS = ('#d98b31', '#438bd0', '#42966d')
-NOISE_LABELS = {'adversarial': 'с отбором шума', 'gaussian': 'без отбора шума'}
+NOISE_LABELS = {'adversarial': '', 'gaussian': 'без отбора шума'}
 BOUNDARY_NAMES = ('Γ₁', 'Γ₂')
 INTERVAL_LABELS = ('x ≤ Γ₁', 'Γ₁ < x < Γ₂', 'x ≥ Γ₂')
 
@@ -47,8 +47,9 @@ def plot_d_comparison(rows, *, k_values, theta):
     ordered = sorted(rows, key=lambda row: (row.alpha, row.N))
     figure = Figure(figsize=(12, 5), layout='constrained')
     axes = figure.subplots(1, 2)
-    figure.suptitle(f'Расхождение по повторам    ·    k = {k}    ·    θ = {theta:g}'
-                    f'    ·    {NOISE_LABELS[ordered[0].noise_mode]}', weight='bold')
+    mode = NOISE_LABELS[ordered[0].noise_mode]
+    figure.suptitle(f'{ordered[0].reference_label}    ·    k = {k}    ·    θ = {theta:g}'
+                    + (f'    ·    {mode}' if mode else ''), weight='bold')
     for ax, metric, title in zip(axes, ('mean_error', 'std_error'),
                                  ('Среднее M[Δ]', 'Стандартное отклонение σ[Δ]')):
         for alpha, series in groupby(ordered, key=lambda row: row.alpha):
@@ -68,7 +69,7 @@ def plot_d_comparison(rows, *, k_values, theta):
     return figure
 
 
-def plot_delta_statistics(k_values, theta, alphas, table, replays, noise_mode):
+def plot_delta_statistics(k_values, theta, alphas, table, replays, noise_mode, reference_label):
     """Двухуровневая шапка объединяет M[Δ] и σ[Δ] для каждого уровня шума."""
     width, height = 1 + 2 * len(alphas), 2 + len(table)
     figure = Figure(figsize=(max(6, width * 1.32), height * 0.43 + 1.15))
@@ -78,7 +79,7 @@ def plot_delta_statistics(k_values, theta, alphas, table, replays, noise_mode):
     ax.set(xlim=(0, width), ylim=(height, 0))
     ax.set_axis_off()
     k = ', '.join(f'{value:g}' for value in k_values)
-    ax.set_title(f'Расхождение Δ   ·   k = {k}   ·   θ = {theta:g}   ·   повторов {replays}',
+    ax.set_title(f'{reference_label}   ·   k = {k}   ·   θ = {theta:g}   ·   повторов {replays}',
                  loc='left', pad=12, fontsize=12, weight='bold', color='#203953')
 
     def cell(x, y, label, *, w=1, h=1):
@@ -98,8 +99,10 @@ def plot_delta_statistics(k_values, theta, alphas, table, replays, noise_mode):
         cell(0, y, str(size))
         for x, value in enumerate(values, 1):
             cell(x, y, f'{value:.6g}'.replace('.', ','))
+    mode = NOISE_LABELS[noise_mode]
     figure.text(0.035, 0.18 / figure.get_figheight(),
-                f'M[Δ] — среднее     σ[Δ] — среднеквадратическое отклонение     ·     {NOISE_LABELS[noise_mode]}',
+                'M[Δ] — среднее     σ[Δ] — среднеквадратическое отклонение'
+                + (f'     ·     {mode}' if mode else ''),
                 fontsize=10, color='#415b73')
     return figure
 
@@ -305,11 +308,11 @@ def plot_intervals(experiment, scenario=None):
         widths = (0.28, 0.24, 0.24, 0.24)
     else:
         a, b = scenario.boundaries[0]
-        observed, reference = scenario.fractions[0], scenario.probabilities[0]
+        observed, reference = scenario.fractions[0], scenario.delta_reference[0]
         contributions, error = scenario.contributions[0], scenario.errors[0]
-        title = 'Расчёт Δ   ·   ' + NOISE_LABELS[experiment.noise_mode]
+        title = f'Расчёт Δ   ·   ориентир {_decimal(reference[0])}'
         caption = _caption(experiment, scenario, replay=0)
-        columns = ('Интервал', 'Число точек', 'Частота', 'Эталон', 'Вклад в Δ')
+        columns = ('Интервал', 'Число точек', 'Частота', 'Ориентир', 'Вклад в Δ')
         widths = (0.24, 0.18, 0.19, 0.19, 0.20)
     subtitle = f'{caption}    ·    Γ₁ = {_decimal(a)}    ·    Γ₂ = {_decimal(b)}'
     rows = [[label, _decimal(q), _decimal(p), _decimal(c)]
@@ -327,7 +330,9 @@ def plot_monotonicity(k_values, theta, checks, noise_mode):
     k = ', '.join(f'{value:g}' for value in k_values)
     passed = sum(c.status == 'pass' for c in checks)
     failed = sum(c.status == 'fail' for c in checks)
-    title = f'Монотонность   ·   k = {k}   ·   θ = {theta:g}   ·   {NOISE_LABELS[noise_mode]}'
+    title = f'Монотонность   ·   {checks[0].first.reference_label}   ·   k = {k}   ·   θ = {theta:g}'
+    if NOISE_LABELS[noise_mode]:
+        title += '   ·   ' + NOISE_LABELS[noise_mode]
     subtitle = (f'Пройдено {passed} из {len(checks)}    ·    Нарушений {failed}'
                 f'    ·    Недостаточно данных {len(checks) - passed - failed}')
     labels = {'pass': 'Да', 'fail': 'Нет', 'insufficient': 'Нет данных'}

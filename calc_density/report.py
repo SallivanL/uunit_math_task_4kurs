@@ -120,13 +120,18 @@ class Report:
 
     def save_summary(self, k_values, theta, rows, *, figure=None):
         directory = self.group_dir(k_values)
+        reference = rows[0].reference
+        if any(row.reference != reference for row in rows):
+            raise ValueError('В одной сводке должны быть строки с одинаковым ориентиром')
+        if reference != 'gamma':
+            directory /= f'delta_{reference}'
         directory.mkdir(parents=True, exist_ok=True)
         suffix = f'_theta_{_number(theta)}'
         _write_csv(directory / f'comparison{suffix}.csv',
                    ('N', 'alpha', 'mean_delta', 'std_delta', 'replays', 'fallback_count',
-                    'noise_mode', 'seed'), (
+                    'noise_mode', 'seed', 'reference'), (
             (row.N, row.alpha, row.mean_error, row.std_error, row.replays, row.fallback_count,
-             row.noise_mode, row.seed)
+             row.noise_mode, row.seed, reference)
             for row in sorted(rows, key=lambda row: (row.N, row.alpha))
         ))
         if figure is not None:
@@ -142,21 +147,23 @@ class Report:
             (size, *(value for alpha in alphas for value in moments[size, alpha]))
             for size in sizes
         ]
-        _write_csv(directory / f'statistics{suffix}.csv', columns, table)
+        _write_csv(directory / f'statistics{suffix}.csv', [*columns, 'reference'],
+                   ((*values, reference) for values in table))
         mode = rows[0].noise_mode
-        statistics = plot_delta_statistics(k_values, theta, alphas, table, rows[0].replays, mode)
+        statistics = plot_delta_statistics(k_values, theta, alphas, table, rows[0].replays, mode,
+                                           rows[0].reference_label)
         statistics.savefig(directory / f'statistics{suffix}.png', dpi=150, bbox_inches='tight',
                            pad_inches=0.2)
 
         checks = check_monotonicity(rows)
         _write_csv(directory / f'monotonicity{suffix}.csv',
                    ('axis', 'required', 'metric', 'N_before', 'alpha_before', 'value_before',
-                    'N_after', 'alpha_after', 'value_after', 'status'), (
+                    'N_after', 'alpha_after', 'value_after', 'status', 'reference'), (
             (c.axis, 'increase' if c.axis == 'alpha' else 'decrease',
              'mean_delta' if c.metric == 'mean_error' else 'std_delta',
              c.first.N, c.first.alpha, getattr(c.first, c.metric),
              c.second.N if c.second else None, c.second.alpha if c.second else None,
-             getattr(c.second, c.metric) if c.second else None, c.status)
+             getattr(c.second, c.metric) if c.second else None, c.status, reference)
             for c in checks
         ))
         trend = plot_monotonicity(k_values, theta, checks, mode)
@@ -169,6 +176,7 @@ REPLAY_COLUMNS = (
     'gamma_1', 'gamma_2', *(f'{area}_count' for area in AREA_KEYS),
     *(f'p_hat_{area}' for area in AREA_KEYS), *REFERENCE_COLUMNS,
     *(f'contribution_{area}' for area in AREA_KEYS), 'delta',
+    *(f'p_gamma_{area}' for area in AREA_KEYS), 'delta_gamma',
 )
 
 
@@ -177,5 +185,5 @@ def _replay_rows(experiment, scenario):
     for j, delta in enumerate(scenario.errors):
         yield (experiment.N, scenario.alpha, scenario.effective_alphas[j], j + 1,
                scenario.shapes[j], scenario.scales[j], *scenario.boundaries[j],
-               *scenario.counts[j], *scenario.fractions[j], *scenario.probabilities[j],
-               *scenario.contributions[j], delta)
+               *scenario.counts[j], *scenario.fractions[j], *scenario.delta_reference[j],
+               *scenario.contributions[j], delta, *scenario.probabilities[j], scenario.gamma_errors[j])
