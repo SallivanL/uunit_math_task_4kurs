@@ -1,18 +1,19 @@
-"""Гамма-смесь, границы по порядковым статистикам и расхождение долей."""
+"""Три способа разбиения гамма-смеси и расхождение долей."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import groupby, pairwise
 from numbers import Integral, Real
 from operator import attrgetter
 
 import numpy as np
 from scipy.optimize import brentq
-from scipy.special import gammainc, gammaincc, gammaincinv, logsumexp
+from scipy.special import gammainc, gammaincc, gammaincinv, gammainccinv, logsumexp
 from scipy.stats import gamma
 
 
 MINIMUM_LEVEL = 0.33
 MAXIMUM_LEVEL = 0.66
+EXTREME_LEVEL = 0.7
 # F_min = 1 − (1 − F)³, F_max = F³. Решаем оба условия относительно F(Γ).
 _BOUNDARY_LEVELS = (
     -np.expm1(np.log1p(-MINIMUM_LEVEL) / 3),
@@ -28,6 +29,7 @@ class TheoryResult:
     mixture_probabilities: np.ndarray
     probabilities: np.ndarray
     error: float
+    extremes: tuple[float, float] | None = None
 
     @property
     def contributions(self):
@@ -51,6 +53,7 @@ class NoiseResult:
     effective_alphas: np.ndarray
     candidate_attempts: np.ndarray | None = None
     accepted: np.ndarray | None = None
+    selected_attempt: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +68,8 @@ class Experiment:
     component_indices: np.ndarray
     noise_results: tuple[NoiseResult, ...]
     noise_mode: str
+    method: int = 1
+    max_noise_attempts: int = 64
 
 
 @dataclass(frozen=True)
@@ -78,6 +83,7 @@ class SummaryRow:
     replays: int
     noise_mode: str
     fallback_count: int = 0
+    method: int = 1
 
 
 def _real(value, name, minimum, *, inclusive=False):
@@ -213,8 +219,55 @@ class GammaModel:
             raise ValueError('Границы должны удовлетворять 0 < Γ₁ < Γ₂ < ∞')
         return _gamma_probabilities(self._shapes, self.theta, boundaries)
 
-    def theory(self):
+    def extreme_boundaries(self, koef=EXTREME_LEVEL):
+        """Для текущих квот находит P(min ≤ x_min) = P(max ≥ x_max) = koef."""
+        koef = _real(koef, 'koef', 0)
+        if koef >= 1:
+            raise ValueError('koef должно быть меньше 1')
+        target = np.log1p(-koef)
+        tail = -np.expm1(target / self.N)
+
+        def find_extreme(probability, inverse):
+            # Решаем при θ=1. Логарифмы заменяют произведение по всем N точкам.
+            def residual(x):
+                with np.errstate(divide='ignore'):
+                    return np.dot(self.quotas, np.log1p(-probability(self._shapes, x))) - target
+
+            bounds = inverse(self._shapes, tail)
+            lower, upper = float(bounds.min()), float(bounds.max())
+            if lower == upper:
+                return lower * self.theta
+            # При округлении корень может совпасть с крайней квантилью.
+            left, right = residual(lower), residual(upper)
+            if np.signbit(left) == np.signbit(right):
+                return self.theta * (lower if abs(left) <= abs(right) else upper)
+            return self.theta * brentq(
+                residual, lower, upper, xtol=np.nextafter(0., 1.), rtol=1e-14, maxiter=1200,
+            )
+
+        x_min = find_extreme(gammainc, gammaincinv)
+        x_max = find_extreme(gammaincc, gammainccinv)
+        if not 0 < x_min < x_max < np.inf:
+            raise ValueError(f'Метод 3, k={self.k_values}, θ={self.theta:g}, N={self.N}, '
+                             f'koef={koef:g}. Нужны 0 < x_min < x_max < ∞. '
+                             'Увеличьте N или уменьшите koef.')
+        return x_min, x_max
+
+    def theory(self, method=1, *, koef=EXTREME_LEVEL):
         """Границы по чистой смеси и DΣ относительно эталонной гаммы."""
+        extremes = None
+        if method == 1:
+            boundaries = tuple(self._quantile(level) for level in _BOUNDARY_LEVELS)
+        elif method == 2:
+            boundaries = (self._quantile(1 / 3), self._quantile(2 / 3))
+        elif method == 3:
+            extremes = self.extreme_boundaries(koef)
+            x_min, x_max = extremes
+            width = (x_max - x_min) / 3
+            boundaries = (x_min + width, x_min + 2 * width)
+        else:
+            raise ValueError('Номер метода должен быть 1, 2 или 3')
+
         # Var(X) = θ² * (E[k] + Var(k)). Считаем Var(k) / E[k],
         # чтобы подобрать масштаб без промежуточного возведения θ в квадрат.
         with np.errstate(over='ignore', divide='ignore', invalid='ignore'):
@@ -222,7 +275,6 @@ class GammaModel:
             dispersion = mean_shape * (self._weights @ np.square(self._shapes / mean_shape - 1))
             shape = mean_shape / (1 + dispersion)
             scale = self.theta * (1 + dispersion)
-            boundaries = tuple(self._quantile(level) for level in _BOUNDARY_LEVELS)
 
         if not _ordered_boundaries(boundaries):
             raise ValueError(f'Чистая смесь k={self.k_values}, θ={self.theta:g}: '
@@ -243,6 +295,7 @@ class GammaModel:
             mixture_probabilities=mixture_probabilities,
             probabilities=probabilities,
             error=discrepancy,
+            extremes=extremes,
         )
 
     def draw(self, replays, rng):
@@ -312,7 +365,7 @@ class _ReplayEvaluation:
     errors: np.ndarray
 
 
-def _evaluate_replays(samples, theory):
+def _evaluate_replays(samples, theory, *, fixed=False):
     # Нормировка перед оценкой моментов позволяет работать с малым и большим θ.
     # Неопределённые подгонки получают NaN и отсеиваются при отборе шума.
     # Одинаковый порядок суммирования нужен для чистых выборок и кандидатов.
@@ -324,8 +377,13 @@ def _evaluate_replays(samples, theory):
         variance = normalized.var(axis=1)
         shapes = mean**2 / variance
         scales = magnitude * (variance / mean)
-        boundaries = _gamma_boundaries(shapes, scales)
-        probabilities = _gamma_probabilities(theory.shape, theory.scale, boundaries)
+        if fixed:
+            # Параметры подгонки остаются в CSV для справки и не влияют на разбиение.
+            boundaries = np.broadcast_to(theory.boundaries, (len(samples), 2))
+            probabilities = np.broadcast_to(theory.mixture_probabilities, (len(samples), 3))
+        else:
+            boundaries = _gamma_boundaries(shapes, scales)
+            probabilities = _gamma_probabilities(theory.shape, theory.scale, boundaries)
         counts = _count_areas(samples, boundaries)
         fractions = counts / samples.shape[1]
         contributions = relative_contributions(fractions, probabilities)
@@ -341,8 +399,9 @@ def _evaluate_replays(samples, theory):
     )
 
 
-def _scenario(samples, alpha, theory, effective_alphas, *, context, attempts=None, accepted=None):
-    evaluated = _evaluate_replays(samples, theory)
+def _scenario(samples, alpha, theory, effective_alphas, *, context, attempts=None, accepted=None,
+              fixed=False, selected_attempt=None):
+    evaluated = _evaluate_replays(samples, theory, fixed=fixed)
     undefined = np.flatnonzero(~np.isfinite(evaluated.errors))
     if undefined.size:
         j = undefined[0]
@@ -374,6 +433,7 @@ def _scenario(samples, alpha, theory, effective_alphas, *, context, attempts=Non
         effective_alphas=effective_alphas,
         candidate_attempts=attempts,
         accepted=accepted,
+        selected_attempt=selected_attempt,
     )
 
 
@@ -462,7 +522,125 @@ def run_experiments(
                 yield Experiment(
                     group, theta, N, model.quotas, seed, theory, clean, components,
                     tuple(scenarios[alpha] for alpha in alphas), noise_mode,
+                    max_noise_attempts=max_noise_attempts,
                 )
+
+
+def _paired_errors(samples, theories):
+    """Два столбца Δ для одних и тех же кандидатов шума."""
+    n = samples.shape[1]
+    second, third = theories
+    counts2 = _count_areas(samples, np.asarray(second.boundaries))
+    counts3 = _count_areas(samples, np.asarray(third.boundaries))
+    # При p = 1/3 сравниваем целые числители, чтобы округление квантилей
+    # не превращало равные Δ в ложный рост или снижение.
+    error2 = np.abs(3 * counts2 - n).sum(axis=1) / n
+    error3 = relative_error(counts3 / n, third.mixture_probabilities)
+    return np.column_stack((error2, error3))
+
+
+def _select_pair(experiment, theories, larger):
+    """Общий отбор для методов 2 и 3. Все кандидаты строятся от исходной X."""
+    clean = experiment.clean_samples
+    limit = experiment.max_noise_attempts
+    # Отдельный поток для каждого случая. Число попыток не влияет на метод 1.
+    params = np.array([experiment.theta, *experiment.k_values], dtype=np.float64)
+    rng = np.random.default_rng(np.random.SeedSequence(
+        [experiment.seed, 2, 3, experiment.N, *params.view(np.uint64).tolist()]
+    ))
+    current = clean.copy()
+    errors = _paired_errors(clean, theories)
+    effective = np.zeros(len(clean))
+    scenarios = {}
+    for alpha in sorted(s.alpha for s in experiment.noise_results):
+        attempts = np.zeros(len(clean), dtype=int)
+        chosen = np.zeros(len(clean), dtype=int)
+        target_mean, target_std = errors.mean(axis=0), errors.std(axis=0)
+        if larger is not None:
+            # Идём от большего N к меньшему. Уже рассчитанная точка остаётся неизменной.
+            bigger = larger[alpha]
+            target_mean = np.maximum(target_mean, [s.mean_error for s in bigger])
+            target_std = np.maximum(target_std, [s.std_error for s in bigger])
+
+        def try_candidates(indices, required):
+            attempts[indices] += 1
+            x = clean[indices]
+            y = _add_noise(x, rng.standard_normal(x.shape), alpha)
+            proposed = _paired_errors(y, theories)
+            valid = np.isfinite(y).all(axis=1) & (np.ptp(y, axis=1) > 0)
+            gain = proposed - errors[indices]
+            ok = valid & (gain >= 0).all(axis=1) & (gain[:, required] > 0).any(axis=1)
+            selected = indices[ok]
+            current[selected] = y[ok]
+            errors[selected] = proposed[ok]
+            effective[selected] = alpha
+            chosen[selected] = attempts[selected]
+            return indices[~ok]
+
+        if alpha > 0:
+            pending = np.arange(len(clean))
+            for _ in range(limit):
+                if not pending.size:
+                    break
+                pending = try_candidates(pending, slice(None))
+
+            # Рост отдельных Δ ещё не гарантирует рост СКО. При нарушении
+            # пробуем усилить расхождение в повторах выше обоих средних.
+            # Каждая дополнительная попытка входит в тот же лимит.
+            while True:
+                means = errors.mean(axis=0)
+                required = means <= target_mean
+                if len(clean) > 1:
+                    required |= errors.std(axis=0) <= target_std
+                if not required.any():
+                    break
+                eligible = (attempts < limit) & (errors >= means).all(axis=1)
+                if not eligible.any():
+                    break
+                try_candidates(np.flatnonzero(eligible), required)
+        scenarios[alpha] = (current.copy(), effective.copy(), attempts, chosen)
+    return scenarios
+
+
+def compare_methods(experiment, *, koef=EXTREME_LEVEL, larger=None):
+    """Сохраняет метод 1 и оценивает два фиксированных разбиения на общей паре X,Y."""
+    if experiment.method != 1:
+        raise ValueError('Для сравнения нужен исходный эксперимент метода 1')
+    model = GammaModel(experiment.k_values, experiment.theta, experiment.N, quotas=experiment.quotas)
+    theories = (model.theory(2), model.theory(3, koef=koef))
+    if experiment.noise_mode == 'adversarial':
+        data = _select_pair(experiment, theories, larger)
+    else:
+        data = {s.alpha: (s.samples, s.effective_alphas, None, None)
+                for s in experiment.noise_results}
+    cases = [experiment]
+    for method, theory in enumerate(theories, 2):
+        context = f'Метод {method}, k={model.k_values}, θ={model.theta:g}, N={model.N}'
+        results = []
+        for source in experiment.noise_results:
+            samples, effective, attempts, chosen = data[source.alpha]
+            results.append(_scenario(
+                samples, source.alpha, theory, effective, context=context, fixed=True,
+                attempts=attempts, accepted=None if chosen is None else chosen > 0,
+                selected_attempt=chosen,
+            ))
+        cases.append(replace(experiment, method=method, theory=theory, noise_results=tuple(results)))
+    return tuple(cases)
+
+
+def compare_group(experiments, *, koef=EXTREME_LEVEL):
+    """Для одной пары k, θ проверяем соседние N и сохраняем исходный порядок вывода."""
+    cases = list(experiments)
+    results = {}
+    larger = None
+    for original in sorted(cases, key=attrgetter('N'), reverse=True):
+        triple = compare_methods(original, koef=koef, larger=larger)
+        results[original.N] = triple
+        larger = {a.alpha: (a, b) for a, b in zip(
+            triple[1].noise_results, triple[2].noise_results, strict=True,
+        )}
+    for original in cases:
+        yield results.pop(original.N)
 
 
 def summarize(experiment):
@@ -471,6 +649,7 @@ def summarize(experiment):
             experiment.N, scenario.alpha, experiment.theory.error, scenario.mean_error,
             scenario.std_error, experiment.seed, len(experiment.clean_samples), experiment.noise_mode,
             int(np.count_nonzero(scenario.effective_alphas != scenario.alpha)),
+            experiment.method,
         )
         for scenario in experiment.noise_results
     ]

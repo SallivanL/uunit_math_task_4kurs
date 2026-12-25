@@ -1,6 +1,7 @@
 import csv
 import tempfile
 import unittest
+from itertools import groupby, product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,8 +10,8 @@ import numpy as np
 from scipy.integrate import quad
 from scipy.stats import gamma
 
-from calc import (GammaModel, SummaryRow, check_monotonicity, classify_samples, relative_error,
-                  run_experiments)
+from calc import (GammaModel, SummaryRow, check_monotonicity, classify_samples, compare_group,
+                  compare_methods, relative_error, run_experiments, summarize)
 from main import main
 from plotting import plot_boundaries, plot_d_comparison, plot_sample_histogram
 
@@ -184,6 +185,116 @@ class CalculationTests(unittest.TestCase):
                 make_case(**settings)
 
 
+class RestoredMethodsTests(unittest.TestCase):
+    def test_equal_probabilities_and_equal_widths_with_fixed_quotas(self):
+        for group, quotas in (((1,), (24,)), ((1, 2, 6), (8, 8, 8)), ((0.4, 5), (11, 13))):
+            with self.subTest(group=group):
+                model = GammaModel(group, 2, sum(quotas), quotas=quotas)
+                second = model.theory(2)
+                np.testing.assert_allclose(model.cdf(second.boundaries), [1/3, 2/3])
+                np.testing.assert_allclose(second.mixture_probabilities, [1/3] * 3)
+                for level in (0.5, 0.7):
+                    third = model.theory(3, koef=level)
+                    lo, hi = third.extremes
+                    dist = gamma(group, scale=2)
+                    self.assertAlmostEqual(1 - np.prod(dist.sf(lo)**quotas), level)
+                    self.assertAlmostEqual(1 - np.prod(dist.cdf(hi)**quotas), level)
+                    widths = np.diff([lo, *third.boundaries, hi])
+                    np.testing.assert_allclose(widths, (hi - lo) / 3)
+
+    def test_historical_bounds_and_probabilities(self):
+        model = GammaModel((1, 2, 6), 1, 24)
+        # Контрольный пример исходных разбиений из коммита 4c3a56c.
+        second, third = model.theory(2), model.theory(3)
+        np.testing.assert_allclose(second.boundaries, [1.14446026212605, 3.58911809687436])
+        np.testing.assert_allclose(third.extremes, [0.141357441429315, 8.65756007243509])
+        np.testing.assert_allclose(third.boundaries, [2.98009165176457, 5.81882586209983])
+        np.testing.assert_allclose(third.mixture_probabilities, [0.60966478, 0.22419131, 0.1661439])
+        larger = GammaModel((1, 2, 6), 1, 402)
+        np.testing.assert_allclose(second.boundaries, larger.theory(2).boundaries)
+        self.assertNotEqual(third.extremes, larger.theory(3).extremes)
+
+    def test_same_samples_but_separate_counts_and_errors(self):
+        for mode in ('adversarial', 'gaussian'):
+            source = make_case(massive_k=(1, 2, 6), noise_mode=mode)
+            cases = compare_methods(source)
+            self.assertIs(cases[0], source)
+            self.assertEqual([case.method for case in cases], [1, 2, 3])
+            for case in cases[1:]:
+                self.assertIs(case.clean_samples, source.clean_samples)
+                a, b = case.theory.boundaries
+                components = gamma(case.k_values, scale=case.theta)
+                p = integrate_intervals(lambda x: components.pdf(x).mean(), (a, b))
+                shared = source if mode == 'gaussian' else cases[1]
+                for base, result in zip(shared.noise_results, case.noise_results, strict=True):
+                    self.assertIs(result.samples, base.samples)
+                    self.assertIs(result.effective_alphas, base.effective_alphas)
+                    np.testing.assert_array_equal(result.accepted, base.accepted)
+                    means = result.samples.mean(axis=1)
+                    variances = result.samples.var(axis=1)
+                    np.testing.assert_allclose(result.shapes, means**2 / variances)
+                    np.testing.assert_allclose(result.scales, variances / means)
+                    np.testing.assert_allclose(result.boundaries, np.tile((a, b), (12, 1)))
+                    np.testing.assert_allclose(result.probabilities, np.tile(p, (12, 1)))
+                    counts = np.array([np.histogram(row, [-np.inf, a, b, np.inf])[0]
+                                       for row in base.samples])
+                    np.testing.assert_array_equal(result.counts, counts)
+                    errors = (np.abs(counts / case.N - p) / p).sum(axis=1)
+                    np.testing.assert_allclose(result.errors, errors, atol=1e-12)
+                    self.assertAlmostEqual(result.mean_error, errors.mean())
+                    self.assertAlmostEqual(result.std_error, errors.std())
+
+    def test_pair_retries_are_reproducible_bounded_and_do_not_mutate_method_one(self):
+        source = make_case(massive_k=(1, 2, 6), alpha_values=(1, 0, 1e-30, 0.2),
+                           max_noise_attempts=3, replays=100)
+        saved = [(s.samples.copy(), s.errors.copy()) for s in source.noise_results]
+        first, second, third = compare_methods(source)
+        repeated = compare_methods(source)
+        self.assertIs(first, source)
+        for scenario, (samples, errors) in zip(first.noise_results, saved, strict=True):
+            np.testing.assert_array_equal(scenario.samples, samples)
+            np.testing.assert_array_equal(scenario.errors, errors)
+        self.assertFalse(np.array_equal(first.noise_results[0].samples, second.noise_results[0].samples))
+        for case in (second, third):
+            self.assertEqual([s.alpha for s in case.noise_results], [1, 0, 1e-30, 0.2])
+            scenarios = sorted(case.noise_results, key=lambda s: s.alpha)
+            np.testing.assert_array_equal(scenarios[0].samples, source.clean_samples)
+            np.testing.assert_array_equal(scenarios[1].candidate_attempts, 3)
+            self.assertFalse(scenarios[1].accepted.any())
+            for prev, cur in zip(scenarios, scenarios[1:]):
+                self.assertTrue(np.all(cur.errors >= prev.errors - 1e-12))
+                self.assertTrue(np.all(cur.candidate_attempts <= 3))
+                self.assertTrue(np.all(cur.selected_attempt <= cur.candidate_attempts))
+                np.testing.assert_array_equal(cur.accepted, cur.selected_attempt > 0)
+                keep = ~cur.accepted
+                np.testing.assert_array_equal(cur.samples[keep], prev.samples[keep])
+                np.testing.assert_array_equal(cur.effective_alphas[keep], prev.effective_alphas[keep])
+            for a, b in zip(case.noise_results, repeated[case.method-1].noise_results, strict=True):
+                np.testing.assert_array_equal(a.samples, b.samples)
+
+    def test_default_grid_has_strict_growth_with_alpha_and_decline_with_n(self):
+        experiments = run_experiments(
+            k_values=(), massive_k=((1,), (5,), (1, 2, 6)), theta_values=(1,),
+            N_values=(24, 102, 402), alpha_values=(0, 0.2, 0.5, 1), replays=2000, seed=20261115,
+        )
+        for group, cases in groupby(experiments, key=lambda case: case.k_values):
+            rows = {1: [], 2: [], 3: []}
+            for triple in compare_group(cases):
+                for case in triple:
+                    rows[case.method].extend(summarize(case))
+            for method, points in rows.items():
+                with self.subTest(group=group, method=method):
+                    checks = check_monotonicity(points)
+                    self.assertEqual(len(checks), 34)
+                    self.assertEqual([c for c in checks if c.status != 'pass'], [])
+
+    def test_invalid_extreme_level_or_reversed_bounds(self):
+        model = GammaModel([1], 1, 2)
+        for koef in (0, 1, 0.8, np.nan):
+            with self.subTest(koef=koef), self.assertRaisesRegex(ValueError, 'koef'):
+                model.theory(3, koef=koef)
+
+
 class TrendTests(unittest.TestCase):
     @staticmethod
     def point(n, alpha, mean, std, repeats=10):
@@ -208,6 +319,26 @@ class TrendTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_gaussian_comparison_keeps_both_scales_and_custom_extreme_level(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = main(massive_k=(1, 5), theta_values=(2, 0.5), N_values=(12,),
+                        alpha_values=(0.2,), replays=4, noise_mode='gaussian', koef=0.55,
+                        results_root=directory)
+            self.assertFalse(list(root.rglob('noise_selection*')))
+            comparison = self.read_csv(root / 'comparison_D' / 'comparison_D.csv')
+            self.assertEqual([float(r['theta']) for r in comparison], [0.5, 2])
+            for row in comparison:
+                theta = float(row['theta'])
+                for method in (1, 2, 3):
+                    folder = root / f'method_{method}' / 'k_1_5'
+                    summary, = self.read_csv(folder / f'comparison_theta_{theta:g}.csv')
+                    self.assertEqual(summary['mean_delta'], row[f'D_method_{method}'])
+                third = root / 'method_3' / 'k_1_5' / f'theory_theta_{theta:g}'
+                theory, = self.read_csv(third / 'N_12' / 'theoretical_areas.csv')
+                reference = gamma([1, 5], scale=theta)
+                self.assertAlmostEqual(1 - np.prod(reference.sf(float(theory['x_min']))**6), 0.55)
+                self.assertAlmostEqual(1 - np.prod(reference.cdf(float(theory['x_max']))**6), 0.55)
+
     def test_each_group_exports_consistent_delta_tables_plots_and_trends(self):
         sizes = (12, 6)
         alphas = (0.5, 0)
@@ -223,7 +354,7 @@ class ReportTests(unittest.TestCase):
                     alpha = float(line.get_label().removeprefix('α='))
                     self.assertEqual(list(line.get_xdata()), sorted(sizes))
                     for n, value in zip(line.get_xdata(), line.get_ydata(), strict=True):
-                        plotted[k_values, n, alpha, metric] = value
+                        plotted[rows[0].method, k_values, n, alpha, metric] = value
             return figure
 
         with tempfile.TemporaryDirectory() as directory:
@@ -231,9 +362,18 @@ class ReportTests(unittest.TestCase):
             with patch('main.plot_d_comparison', side_effect=capture_comparison):
                 main(massive_k=groups, N_values=sizes, alpha_values=alphas, replays=3,
                      results_root=root)
-            self.assertEqual(list(root.glob('comparison*')), [])
-            for k_values, name in zip(groups, ('1', '1_2_6'), strict=True):
-                group = root / f'k_{name}'
+            self.assertEqual({p.name for p in root.iterdir()},
+                             {'method_1', 'method_2', 'method_3', 'comparison_D'})
+            comparison = root / 'comparison_D'
+            self.assertEqual({p.name for p in comparison.iterdir()},
+                             {'comparison_D.csv', 'comparison_D.png'})
+            self.assert_png(comparison / 'comparison_D.png')
+            totals = self.read_csv(comparison / 'comparison_D.csv')
+            self.assertEqual(len(totals), len(groups) * len(sizes) * len(alphas))
+            means = {(r['k'], float(r['theta']), int(r['N']), float(r['alpha'])): r for r in totals}
+            for method, k_values in product((1, 2, 3), groups):
+                name = '_'.join(map(str, k_values))
+                group = root / f'method_{method}' / f'k_{name}'
                 for stem in ('comparison', 'statistics', 'monotonicity', 'theory'):
                     self.assert_png(group / f'{stem}_theta_1.png')
                 checks = self.read_csv(group / 'monotonicity_theta_1.csv')
@@ -251,6 +391,17 @@ class ReportTests(unittest.TestCase):
                     for alpha in alphas:
                         self.assert_png(group / f'delta_theta_1_N_{n}_alpha_{alpha:g}.png')
                         folder = group / f'alpha_{alpha:g}' / f'N_{n}'
+                        for stem in ('boundaries', 'sample_histogram', 'initial_histogram',
+                                     'replay_histograms'):
+                            self.assert_png(next(folder.glob(f'{stem}_*.png')))
+                        for prefix in ('samples', 'noise_selection'):
+                            saved = next(folder.glob(f'{prefix}_*.csv'))
+                            if method == 3:
+                                paired = root / 'method_2' / saved.relative_to(root / 'method_3')
+                                self.assertEqual(saved.read_bytes(), paired.read_bytes())
+                            if prefix == 'noise_selection':
+                                data = self.read_csv(saved)
+                                self.assertEqual('selected_attempt' in data[0], method != 1)
                         recs = [r for r in details if int(r['N']) == n and float(r['alpha']) == alpha]
                         self.assertEqual([int(r['replay']) for r in recs], [1, 2, 3])
                         self.assertEqual(recs, self.read_csv(next(folder.glob('replays_*.csv'))))
@@ -270,12 +421,23 @@ class ReportTests(unittest.TestCase):
                                                np.mean(deltas))
                         self.assertAlmostEqual(float(stats[f'sigma_delta_alpha_{alpha:g}']),
                                                np.std(deltas))
+                        point = means[', '.join(map(str, k_values)), 1, n, alpha]
+                        self.assertAlmostEqual(float(point[f'D_method_{method}']), np.mean(deltas))
                 rows = self.read_csv(group / 'comparison_theta_1.csv')
                 self.assertEqual(len(rows), len(sizes) * len(alphas))
                 for row in rows:
                     for metric in ('mean_delta', 'std_delta'):
-                        key = k_values, int(row['N']), float(row['alpha']), metric
+                        key = method, k_values, int(row['N']), float(row['alpha']), metric
                         self.assertEqual(plotted[key], float(row[metric]))
+                if method == 3:
+                    summary = self.read_csv(group / 'theory_theta_1.csv')
+                    self.assertEqual([int(record['N']) for record in summary], sorted(sizes))
+                    for record in summary:
+                        folder = group / 'theory_theta_1' / f"N_{record['N']}"
+                        self.assert_png(folder / 'intervals.png')
+                        full, = self.read_csv(folder / 'theoretical_areas.csv')
+                        for key in ('x_min', 'gamma_1', 'gamma_2', 'x_max', 'D_sum'):
+                            self.assertEqual(record[key], full[key])
 
     def test_main_exports_same_boundaries_and_discrepancy_in_csv_and_figures(self):
         case = make_case(massive_k=(1, 2, 6), alpha_values=(0, 0.5), replays=5)
@@ -292,7 +454,12 @@ class ReportTests(unittest.TestCase):
             figure = plot_boundaries(experiment, scenario)
             bounds = experiment.theory.boundaries if scenario is None else scenario.boundaries[0]
             self.assert_vertical_lines(figure, bounds)
-            if scenario is None:
+            if experiment.method != 1:
+                x, y = figure.axes[0].lines[0].get_data()
+                np.testing.assert_allclose(y, components.cdf(x[:, None]) @ weights)
+                if experiment.method == 3:
+                    self.assert_vertical_lines(figure, experiment.theory.extremes)
+            elif scenario is None:
                 minimum, maximum = figure.axes[0].lines[:2]
                 for line, probability in ((minimum, components.sf), (maximum, components.cdf)):
                     x = line.get_xdata()
@@ -324,7 +491,7 @@ class ReportTests(unittest.TestCase):
                     replays=5, results_root=root,
                 )
             self.assertEqual(saved, root)
-            group = root / 'k_1_2_6'
+            group = root / 'method_1' / 'k_1_2_6'
             theory_dir = group / 'theory_theta_1' / 'N_24'
             theory, = self.read_csv(theory_dir / 'theoretical_areas.csv')
             self.assertAlmostEqual(float(theory['D_sum']), theoretical_d)
@@ -362,7 +529,6 @@ class ReportTests(unittest.TestCase):
                     np.testing.assert_allclose(boundaries, scenario.boundaries[index])
                     self.assertAlmostEqual(float(replay['delta']), scenario.errors[index])
                     self.assertAlmostEqual(float(replay['delta']), expected_errors[index])
-            self.assertEqual(list(root.rglob('*method*')), [])
 
     def assert_vertical_lines(self, figure, boundaries):
         x_values = []

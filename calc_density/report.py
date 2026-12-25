@@ -3,10 +3,12 @@
 import csv
 from datetime import datetime, timezone
 from pathlib import Path
+from shutil import copyfile
 from uuid import uuid4
 
 from calc import check_monotonicity
-from plotting import plot_delta_statistics, plot_intervals, plot_monotonicity
+from plotting import (plot_delta_statistics, plot_extremes, plot_intervals, plot_method_comparison,
+                      plot_monotonicity)
 
 
 RESULTS_DIR = Path(__file__).resolve().parent / 'results'
@@ -59,22 +61,47 @@ class Report:
             'gamma_shape', 'gamma_scale', 'gamma_1', 'gamma_2',
             *(f'p_mixture_{area}' for area in AREA_KEYS), *REFERENCE_COLUMNS, 'D_sum',
         )
-        _write_csv(directory / 'theoretical_areas.csv', columns, [
-            (theory.shape, theory.scale, *theory.boundaries,
-             *theory.mixture_probabilities, *theory.probabilities, theory.error),
-        ])
+        values = (theory.shape, theory.scale, *theory.boundaries,
+                  *theory.mixture_probabilities, *theory.probabilities, theory.error)
+        if theory.extremes is not None:
+            columns += ('x_min', 'x_max')
+            values += theory.extremes
+        _write_csv(directory / 'theoretical_areas.csv', columns, [values])
 
-        if group_table:
-            group = self.group_dir(experiment.k_values)
-            stem = f'theory_theta_{_number(experiment.theta)}'
-            plot_intervals(experiment).savefig(group / f'{stem}.png', dpi=150)
+        if theory.extremes is not None or group_table:
+            # У метода 3 свои теоретические интервалы для каждого N.
+            stem = (directory / 'intervals' if theory.extremes is not None else
+                    self.group_dir(experiment.k_values) / f'theory_theta_{_number(experiment.theta)}')
+            plot_intervals(experiment).savefig(f'{stem}.png', dpi=150)
             data = list(zip(AREA_KEYS, theory.mixture_probabilities, theory.probabilities,
                             theory.contributions, strict=True))
             data.append(('total', theory.mixture_probabilities.sum(), theory.probabilities.sum(),
                          theory.error))
-            _write_csv(group / f'{stem}.csv', ('area', 'p_mixture', 'p_reference', 'D_sum'), data)
+            _write_csv(Path(f'{stem}.csv'), ('area', 'p_mixture', 'p_reference', 'D_sum'), data)
 
-    def save_scenario(self, experiment, scenario, figures):
+    def save_extremes(self, k_values, theta, theories):
+        group = self.group_dir(k_values)
+        stem = f'theory_theta_{_number(theta)}'
+        rows = [(n, theory.extremes[0], *theory.boundaries, theory.extremes[1], theory.error)
+                for n, theory in sorted(theories.items())]
+        _write_csv(group / f'{stem}.csv',
+                   ('N', 'x_min', 'gamma_1', 'gamma_2', 'x_max', 'D_sum'), rows)
+        plot_extremes(k_values, theta, rows).savefig(group / f'{stem}.png', dpi=150)
+
+    def save_method_comparison(self, comparison, replays, noise_mode):
+        directory = self.run_dir / 'comparison_D'
+        directory.mkdir(exist_ok=True)
+        rows = [
+            (', '.join(map(_number, group)), theta, alpha, n, values[1], values[2], values[3])
+            for (group, theta, alpha, n), values in sorted(comparison.items())
+        ]
+        _write_csv(directory / 'comparison_D.csv',
+                   ('k', 'theta', 'alpha', 'N', 'D_method_1', 'D_method_2', 'D_method_3'), rows)
+        plot_method_comparison(rows, replays, noise_mode).savefig(
+            directory / 'comparison_D.png', dpi=150,
+        )
+
+    def save_scenario(self, experiment, scenario, figures, *, sample_source=None):
         directory = self.alpha_dir(experiment.k_values, scenario.alpha) / f'N_{experiment.N}'
         group = _group_name(experiment.k_values)
         suffix = f'_k_{group}_theta_{_number(experiment.theta)}_N_{experiment.N}'
@@ -82,6 +109,14 @@ class Report:
         _save_figures(directory, suffix, figures)
         _write_csv(directory / f'replays{suffix}.csv', REPLAY_COLUMNS,
                    _replay_rows(experiment, scenario))
+        if sample_source is not None:
+            # Наблюдения и журнал отбора общие. Записываем большие массивы из Python один раз.
+            source = sample_source.alpha_dir(experiment.k_values, scenario.alpha) / f'N_{experiment.N}'
+            copyfile(source / f'samples{suffix}.csv', directory / f'samples{suffix}.csv')
+            if scenario.candidate_attempts is not None:
+                copyfile(source / f'noise_selection{suffix}.csv',
+                         directory / f'noise_selection{suffix}.csv')
+            return
         _write_csv(directory / f'samples{suffix}.csv',
                    ('replay', 'index', 'component_k', 'clean', 'noisy'), (
             (replay, index, experiment.k_values[component], clean, noisy)
@@ -94,9 +129,13 @@ class Report:
             )
         ))
         if scenario.candidate_attempts is not None:
-            _write_csv(directory / f'noise_selection{suffix}.csv',
-                       ('replay', 'alpha', 'effective_alpha', 'candidate_attempts', 'accepted'), (
+            columns = ('replay', 'alpha', 'effective_alpha', 'candidate_attempts', 'accepted')
+            chosen = scenario.selected_attempt
+            if chosen is not None:
+                columns += ('selected_attempt',)
+            _write_csv(directory / f'noise_selection{suffix}.csv', columns, (
                 (replay, scenario.alpha, effective_alpha, attempts, int(accepted))
+                + (() if chosen is None else (chosen[replay - 1],))
                 for replay, (effective_alpha, attempts, accepted) in enumerate(
                     zip(scenario.effective_alphas, scenario.candidate_attempts, scenario.accepted,
                         strict=True), 1
@@ -144,7 +183,8 @@ class Report:
         ]
         _write_csv(directory / f'statistics{suffix}.csv', columns, table)
         mode = rows[0].noise_mode
-        statistics = plot_delta_statistics(k_values, theta, alphas, table, rows[0].replays, mode)
+        statistics = plot_delta_statistics(k_values, theta, alphas, table, rows[0].replays, mode,
+                                           method=rows[0].method)
         statistics.savefig(directory / f'statistics{suffix}.png', dpi=150, bbox_inches='tight',
                            pad_inches=0.2)
 

@@ -15,11 +15,20 @@ COLORS = ('#d98b31', '#438bd0', '#42966d')
 NOISE_LABELS = {'adversarial': '', 'gaussian': 'без отбора шума'}
 BOUNDARY_NAMES = ('Γ₁', 'Γ₂')
 INTERVAL_LABELS = ('x ≤ Γ₁', 'Γ₁ < x < Γ₂', 'x ≥ Γ₂')
+METHOD_LABELS = {
+    1: 'Метод 1 · Эталонная гамма',
+    2: 'Метод 2 · Трети по Y',
+    3: 'Метод 3 · Трети по X',
+}
+
+
+def _reference_label(experiment):
+    return 'Эталонная гамма' if experiment.method == 1 else 'Чистая смесь'
 
 
 def _caption(experiment, scenario=None, *, replay=None):
     k = ', '.join(f'{value:g}' for value in experiment.k_values)
-    parameters = f'k={k}, θ={experiment.theta:g}, N={experiment.N}'
+    parameters = f'Метод {experiment.method} · k={k}, θ={experiment.theta:g}, N={experiment.N}'
     if scenario is None:
         return f'{parameters} · чистая смесь'
 
@@ -48,7 +57,7 @@ def plot_d_comparison(rows, *, k_values, theta):
     figure = Figure(figsize=(12, 5), layout='constrained')
     axes = figure.subplots(1, 2)
     mode = NOISE_LABELS[ordered[0].noise_mode]
-    figure.suptitle(f'Эталонная гамма    ·    k = {k}    ·    θ = {theta:g}'
+    figure.suptitle(f'{METHOD_LABELS[ordered[0].method]}    ·    k = {k}    ·    θ = {theta:g}'
                     + (f'    ·    {mode}' if mode else ''), weight='bold')
     for ax, metric, title in zip(axes, ('mean_error', 'std_error'),
                                  ('Среднее M[Δ]', 'Стандартное отклонение σ[Δ]')):
@@ -69,7 +78,7 @@ def plot_d_comparison(rows, *, k_values, theta):
     return figure
 
 
-def plot_delta_statistics(k_values, theta, alphas, table, replays, noise_mode):
+def plot_delta_statistics(k_values, theta, alphas, table, replays, noise_mode, *, method=1):
     """Двухуровневая шапка объединяет M[Δ] и σ[Δ] для каждого уровня шума."""
     width, height = 1 + 2 * len(alphas), 2 + len(table)
     figure = Figure(figsize=(max(6, width * 1.32), height * 0.43 + 1.15))
@@ -79,7 +88,7 @@ def plot_delta_statistics(k_values, theta, alphas, table, replays, noise_mode):
     ax.set(xlim=(0, width), ylim=(height, 0))
     ax.set_axis_off()
     k = ', '.join(f'{value:g}' for value in k_values)
-    ax.set_title(f'Эталонная гамма   ·   k = {k}   ·   θ = {theta:g}   ·   повторов {replays}',
+    ax.set_title(f'{METHOD_LABELS[method]}   ·   k = {k}   ·   θ = {theta:g}   ·   повторов {replays}',
                  loc='left', pad=12, fontsize=12, weight='bold', color='#203953')
 
     def cell(x, y, label, *, w=1, h=1):
@@ -117,8 +126,51 @@ def _mark_boundaries(ax, boundaries):
                     bbox={'facecolor': 'white', 'edgecolor': 'none', 'alpha': 0.9, 'pad': 2})
 
 
+def _plot_cdf(experiment, scenario, replay):
+    model = GammaModel(experiment.k_values, experiment.theta, experiment.N, quotas=experiment.quotas)
+    a, b = experiment.theory.boundaries
+    extremes = experiment.theory.extremes
+    caption = _caption(experiment, scenario, replay=replay)
+    if extremes is None:
+        title = 'Две границы на уровнях F(x) = ⅓ и ⅔'
+        lower, upper = 0, model._quantile(0.98)
+    else:
+        title = 'Три равных отрезка между границами минимума и максимума'
+        low, high = extremes
+        padding = (high - low) * 0.1
+        lower, upper = max(0, low - padding), high + padding
+
+    figure, ax = _axes(f'{title}\n{caption}', 'Значение x', 'Функция распределения F(x)')
+    x = np.unique(np.r_[np.linspace(lower, upper, 1200), a, b])
+    ax.plot(x, model.cdf(x), label='Чистая смесь', color='#203953', linewidth=2)
+    if scenario is not None:
+        values = np.sort(scenario.samples[replay])
+        ax.step(np.r_[min(lower, values[0]), values, max(upper, values[-1])],
+                np.r_[0, np.arange(1, len(values) + 1) / len(values), 1],
+                where='post', label='Эмпирическая функция', color='#7c5796', linewidth=1.4)
+    if extremes is None:
+        ax.set_yticks([0, 1 / 3, 2 / 3, 1], ['0', '1/3', '2/3', '1'])
+        for start, end, color in zip((0, 1 / 3, 2 / 3), (1 / 3, 2 / 3, 1), COLORS):
+            ax.axhspan(start, end, color=color, alpha=0.12)
+        ax.hlines([1 / 3, 2 / 3], 0, [a, b], color='#495764', linestyle='--')
+        ax.scatter([a, b], [1 / 3, 2 / 3], color='#203953', zorder=4)
+    else:
+        for start, end, color in zip((low, a, b), (a, b, high), COLORS):
+            ax.axvspan(start, end, color=color, alpha=0.16)
+        for x_limit, name, align in zip(extremes, ('min', 'max'), ('left', 'right')):
+            ax.axvline(x_limit, color='#203953', linestyle=':', linewidth=1.4)
+            ax.text(x_limit, 0.05, f'x_{name} = {_decimal(x_limit)}', ha=align,
+                    transform=ax.get_xaxis_transform(), bbox=dict(fc='white', ec='none', alpha=0.9))
+    _mark_boundaries(ax, (a, b))
+    ax.set(xlim=(lower, upper), ylim=(0, 1.03))
+    ax.legend(loc='lower center', bbox_to_anchor=(0.5, 0.1), ncols=2)
+    return figure
+
+
 def plot_boundaries(experiment, scenario=None, *, replay=0):
-    """Плотности минимума и максимума из трёх и площади до границ."""
+    """Плотности экстремумов для метода 1 или разбиение функции распределения."""
+    if experiment.method != 1:
+        return _plot_cdf(experiment, scenario, replay)
     if scenario is None:
         distribution = GammaModel(experiment.k_values, experiment.theta, experiment.N,
                                   quotas=experiment.quotas)
@@ -200,7 +252,7 @@ def plot_sample_histogram(experiment, scenario, *, replay=0):
     expected = experiment.N * scenario.probabilities[replay]
     observed = scenario.counts[replay]
     expected_bars = counts_ax.bar(positions - 0.19, expected, 0.38, color='#a0a9b4',
-                                  label='Эталонная гамма')
+                                  label=_reference_label(experiment))
     observed_bars = counts_ax.bar(positions + 0.19, observed, 0.38, color='#485969',
                                   label='Практически')
     counts_ax.bar_label(expected_bars,
@@ -226,7 +278,7 @@ def plot_replay_histogram(experiment, scenario):
     observed_bars = ax.bar(positions - 0.19, observed, 0.38, color=COLORS,
                            label='Фактические доли')
     reference_bars = ax.bar(positions + 0.19, reference, 0.38, color='#a0a9b4',
-                            label='Эталонная гамма')
+                            label=_reference_label(experiment))
     for bars in (observed_bars, reference_bars):
         ax.bar_label(bars, fmt='%.4f', padding=3)
     ax.set_xticks(positions, INTERVAL_LABELS)
@@ -294,6 +346,36 @@ def _table_figure(title, subtitle, headers, rows, widths, *, total=False):
     return figure, table
 
 
+def plot_method_comparison(rows, replays, noise_mode):
+    """Одна таблица средних Δ для всех сочетаний параметров."""
+    data = [[k, _decimal(theta), _decimal(alpha), str(n), *map(_decimal, values)]
+            for k, theta, alpha, n, *values in rows]
+    selection = ('общие чистые выборки    ·    отбор шума отдельно для 1 и пары 2, 3'
+                 if noise_mode == 'adversarial' else 'общие выборки без отбора шума')
+    figure, table = _table_figure(
+        'Сравнение трёх методов по D',
+        f'D = M[Δ]    ·    повторов {replays}    ·    {selection}',
+        ('k', 'θ', 'α', 'N', 'D · метод 1', 'D · метод 2', 'D · метод 3'),
+        data, (0.18, 0.09, 0.1, 0.09, 0.18, 0.18, 0.18),
+    )
+    for i, row in enumerate(rows, 1):
+        if i == 1 or row[:2] != rows[i - 2][:2]:
+            for column in range(7):
+                table[i, column].set_facecolor('#deebf5')
+    return figure
+
+
+def plot_extremes(k_values, theta, rows):
+    k = ', '.join(f'{value:g}' for value in k_values)
+    return _table_figure(
+        f'Метод 3    ·    k = {k}    ·    θ = {theta:g}',
+        'Разбиение по X и теоретическое расхождение чистой смеси с эталонной гаммой',
+        ('N', 'x_min', 'Γ₁', 'Γ₂', 'x_max', 'DΣ'),
+        [[str(n), *map(_decimal, values)] for n, *values in rows],
+        (0.1, 0.18, 0.18, 0.18, 0.18, 0.18),
+    )[0]
+
+
 def plot_intervals(experiment, scenario=None):
     """Три слагаемых DΣ для теории или Δ для первого повтора."""
     if scenario is None:
@@ -301,16 +383,18 @@ def plot_intervals(experiment, scenario=None):
         a, b = theory.boundaries
         observed, reference = theory.mixture_probabilities, theory.probabilities
         contributions, error = theory.contributions, theory.error
-        title = 'Теоретическое расхождение DΣ'
+        title = f'Теоретическое расхождение DΣ    ·    метод {experiment.method}'
         k = ', '.join(f'{value:g}' for value in experiment.k_values)
         caption = f'k={k}, θ={experiment.theta:g}'
-        columns = ('Интервал', 'Смесь', 'Эталон', 'Вклад в DΣ')
+        if theory.extremes is not None:
+            caption += f', N={experiment.N}'
+        columns = ('Интервал', 'Смесь', 'Эталонная гамма', 'Вклад в DΣ')
         widths = (0.28, 0.24, 0.24, 0.24)
     else:
         a, b = scenario.boundaries[0]
         observed, reference = scenario.fractions[0], scenario.probabilities[0]
         contributions, error = scenario.contributions[0], scenario.errors[0]
-        title = 'Расчёт Δ   ·   эталонная гамма'
+        title = f'Расчёт Δ   ·   {_reference_label(experiment).lower()}'
         caption = _caption(experiment, scenario, replay=0)
         columns = ('Интервал', 'Число точек', 'Частота', 'Эталон', 'Вклад в Δ')
         widths = (0.24, 0.18, 0.19, 0.19, 0.20)
@@ -330,7 +414,7 @@ def plot_monotonicity(k_values, theta, checks, noise_mode):
     k = ', '.join(f'{value:g}' for value in k_values)
     passed = sum(c.status == 'pass' for c in checks)
     failed = sum(c.status == 'fail' for c in checks)
-    title = f'Монотонность   ·   Эталонная гамма   ·   k = {k}   ·   θ = {theta:g}'
+    title = f'Монотонность   ·   Метод {checks[0].first.method}   ·   k = {k}   ·   θ = {theta:g}'
     if NOISE_LABELS[noise_mode]:
         title += '   ·   ' + NOISE_LABELS[noise_mode]
     subtitle = (f'Пройдено {passed} из {len(checks)}    ·    Нарушений {failed}'
