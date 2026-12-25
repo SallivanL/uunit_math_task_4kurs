@@ -48,7 +48,7 @@ def plot_d_comparison(rows, *, k_values, theta):
     figure = Figure(figsize=(12, 5), layout='constrained')
     axes = figure.subplots(1, 2)
     mode = NOISE_LABELS[ordered[0].noise_mode]
-    figure.suptitle(f'{ordered[0].reference_label}    ·    k = {k}    ·    θ = {theta:g}'
+    figure.suptitle(f'Эталонная гамма    ·    k = {k}    ·    θ = {theta:g}'
                     + (f'    ·    {mode}' if mode else ''), weight='bold')
     for ax, metric, title in zip(axes, ('mean_error', 'std_error'),
                                  ('Среднее M[Δ]', 'Стандартное отклонение σ[Δ]')):
@@ -69,7 +69,7 @@ def plot_d_comparison(rows, *, k_values, theta):
     return figure
 
 
-def plot_delta_statistics(k_values, theta, alphas, table, replays, noise_mode, reference_label):
+def plot_delta_statistics(k_values, theta, alphas, table, replays, noise_mode):
     """Двухуровневая шапка объединяет M[Δ] и σ[Δ] для каждого уровня шума."""
     width, height = 1 + 2 * len(alphas), 2 + len(table)
     figure = Figure(figsize=(max(6, width * 1.32), height * 0.43 + 1.15))
@@ -79,7 +79,7 @@ def plot_delta_statistics(k_values, theta, alphas, table, replays, noise_mode, r
     ax.set(xlim=(0, width), ylim=(height, 0))
     ax.set_axis_off()
     k = ', '.join(f'{value:g}' for value in k_values)
-    ax.set_title(f'{reference_label}   ·   k = {k}   ·   θ = {theta:g}   ·   повторов {replays}',
+    ax.set_title(f'Эталонная гамма   ·   k = {k}   ·   θ = {theta:g}   ·   повторов {replays}',
                  loc='left', pad=12, fontsize=12, weight='bold', color='#203953')
 
     def cell(x, y, label, *, w=1, h=1):
@@ -308,11 +308,11 @@ def plot_intervals(experiment, scenario=None):
         widths = (0.28, 0.24, 0.24, 0.24)
     else:
         a, b = scenario.boundaries[0]
-        observed, reference = scenario.fractions[0], scenario.delta_reference[0]
+        observed, reference = scenario.fractions[0], scenario.probabilities[0]
         contributions, error = scenario.contributions[0], scenario.errors[0]
-        title = f'Расчёт Δ   ·   ориентир {_decimal(reference[0])}'
+        title = 'Расчёт Δ   ·   эталонная гамма'
         caption = _caption(experiment, scenario, replay=0)
-        columns = ('Интервал', 'Число точек', 'Частота', 'Ориентир', 'Вклад в Δ')
+        columns = ('Интервал', 'Число точек', 'Частота', 'Эталон', 'Вклад в Δ')
         widths = (0.24, 0.18, 0.19, 0.19, 0.20)
     subtitle = f'{caption}    ·    Γ₁ = {_decimal(a)}    ·    Γ₂ = {_decimal(b)}'
     rows = [[label, _decimal(q), _decimal(p), _decimal(c)]
@@ -330,7 +330,7 @@ def plot_monotonicity(k_values, theta, checks, noise_mode):
     k = ', '.join(f'{value:g}' for value in k_values)
     passed = sum(c.status == 'pass' for c in checks)
     failed = sum(c.status == 'fail' for c in checks)
-    title = f'Монотонность   ·   {checks[0].first.reference_label}   ·   k = {k}   ·   θ = {theta:g}'
+    title = f'Монотонность   ·   Эталонная гамма   ·   k = {k}   ·   θ = {theta:g}'
     if NOISE_LABELS[noise_mode]:
         title += '   ·   ' + NOISE_LABELS[noise_mode]
     subtitle = (f'Пройдено {passed} из {len(checks)}    ·    Нарушений {failed}'
